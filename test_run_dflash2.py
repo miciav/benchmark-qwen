@@ -33,6 +33,7 @@ ENVIRONMENT_CONTROLS = {
     "FAKE_CONTAINER_LABEL",
     "FAKE_RUNNING",
     "FAKE_IMAGE_EXISTS",
+    "FAKE_DOCKER_PULL_SLEEP",
     "FAKE_PORT_STATUS",
     "FAKE_HEALTH_STATUS",
     "FAKE_CURL_SLEEP",
@@ -105,6 +106,7 @@ class LauncherContractTests(unittest.TestCase):
                 "Id": CONTAINER_ID,
                 "Config": {
                     "Image": IMAGE,
+                    "Entrypoint": None,
                     "Cmd": cls._server_command(),
                     "Labels": {"com.michele.benchmark": "qwen38-dflash2"},
                 },
@@ -113,6 +115,7 @@ class LauncherContractTests(unittest.TestCase):
                         f"{temp_path / 'huggingface'}:/root/.cache/huggingface"
                     ],
                     "IpcMode": "host",
+                    "NetworkMode": "default",
                     "PortBindings": {
                         "30000/tcp": [
                             {"HostIp": "127.0.0.1", "HostPort": "8888"}
@@ -162,7 +165,7 @@ class LauncherContractTests(unittest.TestCase):
             '          *) printf "%s\\n" "$FAKE_INSPECT_JSON" ;;\n'
             "        esac\n"
             "        ;;\n"
-            "      pull) exit 0 ;;\n"
+            '      pull) if [ -n "${FAKE_DOCKER_PULL_SLEEP:-}" ]; then sleep "$FAKE_DOCKER_PULL_SLEEP"; fi ;;\n'
             '      logs) printf "%s\\n" "$FAKE_DOCKER_LOGS"; exit "$FAKE_DOCKER_LOG_STATUS" ;;\n'
             "    esac\n"
             "    ;;\n"
@@ -368,6 +371,7 @@ class LauncherContractTests(unittest.TestCase):
     def test_start_refuses_labeled_container_with_mismatched_configuration(self):
         mutations = (
             "image",
+            "entrypoint",
             "target_model",
             "revision",
             "draft_revision",
@@ -378,6 +382,7 @@ class LauncherContractTests(unittest.TestCase):
             "host_binding",
             "host_port",
             "ipc",
+            "network_mode",
             "gpus",
         )
         for mutation in mutations:
@@ -390,6 +395,8 @@ class LauncherContractTests(unittest.TestCase):
                 config = payload[0]
                 if mutation == "image":
                     config["Config"]["Image"] = "lmsysorg/sglang:stale"
+                elif mutation == "entrypoint":
+                    config["Config"]["Entrypoint"] = ["/bin/false"]
                 elif mutation in {
                     "target_model",
                     "revision",
@@ -422,6 +429,8 @@ class LauncherContractTests(unittest.TestCase):
                     ] = "9999"
                 elif mutation == "ipc":
                     config["HostConfig"]["IpcMode"] = "private"
+                elif mutation == "network_mode":
+                    config["HostConfig"]["NetworkMode"] = "host"
                 else:
                     config["HostConfig"]["DeviceRequests"] = []
                 env, _, curl_calls, _ = self._fake_runtime(
@@ -437,6 +446,25 @@ class LauncherContractTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("configuration", result.stderr)
                 self.assertEqual(self._calls(curl_calls), [])
+
+    def test_start_begins_readiness_deadline_after_preparation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, _, _, _ = self._fake_runtime(
+                Path(temp),
+                FAKE_DOCKER_PULL_SLEEP="1.2",
+                STARTUP_TIMEOUT="1",
+            )
+
+            result = subprocess.run(
+                [SCRIPT, "start"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=4,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DFlash2 ready", result.stdout)
 
     def test_status_bounds_a_blocking_health_request(self):
         with tempfile.TemporaryDirectory() as temp:

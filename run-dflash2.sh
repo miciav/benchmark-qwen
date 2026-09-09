@@ -92,12 +92,16 @@ runtime = config.get("Config") or {}
 host = config.get("HostConfig") or {}
 if runtime.get("Image") != image:
     reject("image digest reference")
+if "Entrypoint" not in runtime or runtime.get("Entrypoint") is not None:
+    reject("image entrypoint")
 if runtime.get("Cmd") != expected_command:
     reject("server command")
 if (runtime.get("Labels") or {}).get("com.michele.benchmark") != "qwen38-dflash2":
     reject("ownership label")
 if host.get("IpcMode") != "host":
     reject("IPC mode")
+if host.get("NetworkMode") != "default":
+    reject("network mode")
 
 expected_bind = f"{cache}:/root/.cache/huggingface"
 if not any(bind in {expected_bind, expected_bind + ":rw"} for bind in host.get("Binds") or []):
@@ -230,12 +234,13 @@ start_server() {
   command -v curl >/dev/null 2>&1 || fail "curl not found in PATH"
   command -v python3 >/dev/null 2>&1 || fail "python3 not found in PATH"
   command -v timeout >/dev/null 2>&1 || fail "timeout not found in PATH"
-  local deadline=$((SECONDS + STARTUP_TIMEOUT))
+  local deadline
   if resolve_owned_container; then
     validate_container_config
     if [[ "$(docker inspect --format '{{.State.Running}}' "$RESOLVED_CONTAINER_ID" 2>/dev/null)" != "true" ]]; then
       fail "owned container $CONTAINER_NAME is stopped; run stop before recreating it"
     fi
+    deadline=$((SECONDS + STARTUP_TIMEOUT))
     verify_ready "$deadline"
     echo "DFlash2 ready at $BASE_URL (existing container)"
     return
@@ -261,6 +266,7 @@ start_server() {
     "$IMAGE" \
     "${SERVER_ARGS[@]}")"
 
+  deadline=$((SECONDS + STARTUP_TIMEOUT))
   wait_for_health "$deadline"
   verify_ready "$deadline"
   echo "DFlash2 ready at $BASE_URL"
