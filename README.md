@@ -114,6 +114,13 @@ Ctrl+C rimuove il container del benchmark e conserva i risultati già raccolti.
 Questa è una qualifica separata del percorso SGLang DFlash2 sulla GB10. Sul nodo host
 servono Python 3 standard library, Docker e accesso alla GPU; il primo avvio scarica
 immagini e checkpoint nella cache Hugging Face e può consumare circa 40–65 GB.
+Prima di creare un container, `start` richiede almeno **70 GiB liberi** sia sul
+filesystem di `HF_CACHE` sia su quello di `DockerRootDir`, rilevato da Docker.
+La soglia conservativa supera il preflight di 70 GB previsto dal piano; si può
+impostare esplicitamente con `MIN_FREE_GIB=...` (intero positivo). Il controllo
+mostra percorso, spazio richiesto e disponibile e blocca pull/avvio se lo spazio
+non basta o non è misurabile. Non elimina dati. Il riuso di un server già pronto
+non richiede questo margine aggiuntivo.
 L'immagine è fissata a
 `lmsysorg/sglang@sha256:00205b89f74691f76a0ffbd6846376d9323971930a5d59bf63a65dadc7d67927`.
 Il modello target è `RadixArk/Qwen3.8-27B-NVFP4` (revision
@@ -153,6 +160,22 @@ le metriche. Il target di qualifica è almeno **60 tok/s** in decode; leggere in
 decode tok/s, TTFT, latenza e correttezza/qualità dell'output: la qualità del codice e
 del risultato conta in aggiunta al throughput (code quality matters in addition to
 throughput).
+
+Gli errori di avvio/verifica conservano log correnti, `deployment.json` e motivo
+con stato della cattura in `results-dflash2/failures/<timestamp>/` (ignorato da
+Git; personalizzabile con `FAILURES_DIR`). Un log privo dei marker non sostituisce
+il precedente log verificato. Le credenziali presenti nell'ambiente e i valori
+di token/chiavi o header Bearer riconoscibili vengono oscurati prima di scrivere
+i log; la configurazione contiene solo argomenti espliciti, senza dump dell'ambiente.
+
+Il `config.json` di ogni nuova prova include `deployment`: digest immagine,
+ID container, frazione memoria effettiva e argomenti Docker/SGLang con revision
+target/draft. Il launcher lo passa tramite `--deployment-config`; usando il client
+Python direttamente senza questa opzione, il campo è `null`. Solo un warm-up
+fallito produce `warmup-error.json`, con risposta, eventi e tempi disponibili.
+`REQUEST_TIMEOUT` limita l'intera richiesta, anche con stream lento o bloccato;
+i byte parziali ricevuti restano negli artefatti di errore. Il client usa il timer
+POSIX `SIGALRM` e va eseguito nel thread principale su Linux, come fa il launcher.
 
 Come semplice evidenza di confronto raccolta in precedenza con il benchmark locale vLLM,
 FP8+MTP ha misurato 18.67 tok/s e NVFP4+MTP 16.72 tok/s. Questi numeri sono confronti

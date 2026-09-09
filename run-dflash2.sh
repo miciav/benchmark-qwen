@@ -14,11 +14,15 @@ POLL_INTERVAL="${POLL_INTERVAL:-5}"
 REPEATS="${REPEATS:-3}"
 MAX_TOKENS="${MAX_TOKENS:-512}"
 REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-600}"
+MIN_FREE_GIB="${MIN_FREE_GIB-70}"
 HF_CACHE="${HF_CACHE:-/home/michele/.cache/huggingface}"
 LOG_FILE="${LOG_FILE:-${SCRIPT_DIR}/.sglang-dflash2.log}"
 RESULTS_DIR="${RESULTS_DIR:-${SCRIPT_DIR}/results-dflash2}"
+FAILURES_DIR="${FAILURES_DIR:-${RESULTS_DIR}/failures}"
 BASE_URL="http://127.0.0.1:${PORT}"
 RESOLVED_CONTAINER_ID=""
+CURRENT_LOG=""
+LOG_CAPTURE_STATUS=0
 SERVER_ARGS=(
   python3 -m sglang.launch_server
   --host 0.0.0.0
@@ -42,14 +46,82 @@ SERVER_ARGS=(
   --max-running-requests 4
   --disable-prefill-cuda-graph
 )
+DOCKER_ARGS=(
+  --name "$CONTAINER_NAME"
+  --label "$CONTAINER_LABEL"
+  --gpus all
+  --ipc=host
+  -p "127.0.0.1:${PORT}:30000"
+  -v "${HF_CACHE}:/root/.cache/huggingface"
+)
 
 usage() {
   echo "Usage: ./run-dflash2.sh start|test|status|logs|stop" >&2
 }
 
 fail() {
+  if [[ -n "$RESOLVED_CONTAINER_ID" ]]; then
+    if ! persist_failure "$*"; then
+      echo "run-dflash2.sh: could not save complete failure evidence; current log: ${CURRENT_LOG:-unavailable}" >&2
+    fi
+  fi
   echo "run-dflash2.sh: $*" >&2
   exit 1
+}
+
+deployment_config() {
+  python3 -c '
+import json
+import sys
+image, container_id, memory, docker_count, *args = sys.argv[1:]
+print(json.dumps({
+    "image": image,
+    "container_id": container_id,
+    "memory_fraction": float(memory),
+    "docker_args": args[:int(docker_count)],
+    "server_args": args[int(docker_count):],
+}))
+' "$IMAGE" "$RESOLVED_CONTAINER_ID" "$MEM_FRACTION" "${#DOCKER_ARGS[@]}" "${DOCKER_ARGS[@]}" "${SERVER_ARGS[@]}"
+}
+
+capture_current_logs() {
+  # Redact before writing even a temporary file. Never dump Docker Config.Env.
+  docker logs "$RESOLVED_CONTAINER_ID" 2>&1 | python3 -c '
+import os
+import re
+import sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+secret_name = re.compile(r"TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION", re.I)
+for value in sorted({value for name, value in os.environ.items() if value and secret_name.search(name)}, key=len, reverse=True):
+    text = text.replace(value, "[REDACTED]")
+text = re.sub(r"(?i)(bearer\s+)[^\s\x22\x27,;]+", r"\1[REDACTED]", text)
+text = re.sub(r"(?i)([\w-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[\w-]*[\x22\x27]?\s*[:=]\s*[\x22\x27]?)[^\s\x22\x27,;}]+", r"\1[REDACTED]", text)
+text = re.sub(r"\bhf_[A-Za-z0-9_]+", "[REDACTED]", text)
+sys.stdout.write(text)
+'
+}
+
+persist_failure() {
+  local reason="$1" artifact_dir capture_status="$LOG_CAPTURE_STATUS"
+  mkdir -p -- "$FAILURES_DIR" || return 1
+  artifact_dir="$(umask 077; mktemp -d "${FAILURES_DIR}/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" || return 1
+  deployment_config >"${artifact_dir}/deployment.json" || return 1
+  if [[ -n "$CURRENT_LOG" && -f "$CURRENT_LOG" ]]; then
+    cp -- "$CURRENT_LOG" "${artifact_dir}/container.log" || return 1
+  else
+    capture_status=0
+    capture_current_logs >"${artifact_dir}/container.log" || capture_status=$?
+  fi
+  python3 -c '
+import json
+import sys
+print(json.dumps({"reason": sys.argv[1], "log_capture_status": int(sys.argv[2])}, indent=2))
+' "$reason" "$capture_status" >"${artifact_dir}/failure.json" || return 1
+  echo "Failure evidence: $artifact_dir" >&2
+  if [[ -n "$CURRENT_LOG" ]]; then
+    rm -f -- "$CURRENT_LOG" || return 1
+    CURRENT_LOG=""
+  fi
 }
 
 validate_positive_integer() {
@@ -59,14 +131,15 @@ validate_positive_integer() {
 }
 
 resolve_owned_container() {
-  local identity actual_label
+  local identity actual_label container_id
   if ! identity="$(docker inspect --format '{{.Id}}{{printf "\t"}}{{index .Config.Labels "com.michele.benchmark"}}' "$CONTAINER_NAME" 2>/dev/null)"; then
     return 1
   fi
-  IFS=$'\t' read -r RESOLVED_CONTAINER_ID actual_label <<<"$identity"
-  [[ -n "$RESOLVED_CONTAINER_ID" && "$actual_label" == "qwen38-dflash2" ]] || {
+  IFS=$'\t' read -r container_id actual_label <<<"$identity"
+  [[ -n "$container_id" && "$actual_label" == "qwen38-dflash2" ]] || {
     fail "refusing container $CONTAINER_NAME: required label $CONTAINER_LABEL"
   }
+  RESOLVED_CONTAINER_ID="$container_id"
 }
 
 validate_container_config() {
@@ -132,32 +205,25 @@ require_running_container() {
   }
 }
 
-show_diagnostic_logs() {
-  docker logs "$RESOLVED_CONTAINER_ID" >&2 2>&1 || true
-}
-
 verify_dflash_logs() {
-  local temporary_log
-  temporary_log="$(mktemp "${LOG_FILE}.tmp.XXXXXX")" || {
+  CURRENT_LOG="$(mktemp "${LOG_FILE}.tmp.XXXXXX")" || {
     fail "cannot create temporary container log"
   }
-  if ! docker logs "$RESOLVED_CONTAINER_ID" >"$temporary_log" 2>&1; then
-    cat "$temporary_log" >&2
-    rm -f -- "$temporary_log"
+  LOG_CAPTURE_STATUS=0
+  capture_current_logs >"$CURRENT_LOG" || LOG_CAPTURE_STATUS=$?
+  if ((LOG_CAPTURE_STATUS != 0)); then
     fail "container log capture failed"
   fi
-  if ! grep -Fq -e "speculative_algorithm='DFLASH'" -e "'speculative_algorithm': 'DFLASH'" "$temporary_log"; then
-    rm -f -- "$temporary_log"
+  if ! grep -Fq -e "speculative_algorithm='DFLASH'" -e "'speculative_algorithm': 'DFLASH'" "$CURRENT_LOG"; then
     fail "missing DFLASH configuration marker in container log"
   fi
-  if ! grep -Fq "Initialized DFLASH draft runner" "$temporary_log"; then
-    rm -f -- "$temporary_log"
+  if ! grep -Fq "Initialized DFLASH draft runner" "$CURRENT_LOG"; then
     fail "missing initialized DFLASH draft runner marker in container log"
   fi
-  if ! mv -f -- "$temporary_log" "$LOG_FILE"; then
-    rm -f -- "$temporary_log"
+  if ! mv -f -- "$CURRENT_LOG" "$LOG_FILE"; then
     fail "cannot replace container log evidence"
   fi
+  CURRENT_LOG=""
 }
 
 verify_ready() {
@@ -203,12 +269,10 @@ wait_for_health() {
   local deadline="$1"
   while ! curl_before_deadline "$deadline" "${BASE_URL}/health" >/dev/null 2>&1; do
     if [[ "$(docker inspect --format '{{.State.Running}}' "$RESOLVED_CONTAINER_ID" 2>/dev/null || true)" != "true" ]]; then
-      show_diagnostic_logs
       fail "container exited during startup"
     fi
     local remaining=$((deadline - SECONDS))
     if ((remaining <= 0)); then
-      show_diagnostic_logs
       fail "startup timed out after ${STARTUP_TIMEOUT}s"
     fi
     local sleep_for="$POLL_INTERVAL"
@@ -230,10 +294,26 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
 PY
 }
 
+check_free_space() {
+  local path="$1"
+  LC_ALL=C df -Pk -- "$path" | python3 -c '
+import sys
+path, required_gib = sys.argv[1:]
+try:
+    available_kib = int(sys.stdin.read().splitlines()[-1].split()[3])
+except (IndexError, ValueError):
+    raise SystemExit(f"cannot determine free space: path={path} required={required_gib} GiB available=unknown")
+print(f"Disk preflight: path={path} required={required_gib} GiB available={available_kib / 1048576:.2f} GiB", file=sys.stderr)
+if available_kib < int(required_gib) * 1048576:
+    raise SystemExit("insufficient free disk space; no image pull or container start performed")
+' "$path" "$MIN_FREE_GIB" || fail "disk preflight failed: $path"
+}
+
 start_server() {
   command -v curl >/dev/null 2>&1 || fail "curl not found in PATH"
   command -v python3 >/dev/null 2>&1 || fail "python3 not found in PATH"
   command -v timeout >/dev/null 2>&1 || fail "timeout not found in PATH"
+  command -v df >/dev/null 2>&1 || fail "df not found in PATH"
   local deadline
   if resolve_owned_container; then
     validate_container_config
@@ -251,18 +331,18 @@ start_server() {
   [[ -d "$HF_CACHE" && -r "$HF_CACHE" && -w "$HF_CACHE" ]] || {
     fail "HF_CACHE must be a readable, writable directory: $HF_CACHE"
   }
+  check_free_space "$HF_CACHE"
+  local docker_root
+  docker_root="$(docker info --format '{{.DockerRootDir}}')" || fail "cannot determine Docker storage path"
+  [[ "$docker_root" == /* ]] || fail "invalid Docker storage path: $docker_root"
+  check_free_space "$docker_root"
 
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker pull "$IMAGE"
   fi
 
   RESOLVED_CONTAINER_ID="$(docker run -d \
-    --name "$CONTAINER_NAME" \
-    --label "$CONTAINER_LABEL" \
-    --gpus all \
-    --ipc=host \
-    -p "127.0.0.1:${PORT}:30000" \
-    -v "${HF_CACHE}:/root/.cache/huggingface" \
+    "${DOCKER_ARGS[@]}" \
     "$IMAGE" \
     "${SERVER_ARGS[@]}")"
 
@@ -278,13 +358,16 @@ run_benchmark() {
   command -v timeout >/dev/null 2>&1 || fail "timeout not found in PATH"
   require_running_container
   verify_ready "$((SECONDS + STARTUP_TIMEOUT))"
+  local deployment_json
+  deployment_json="$(deployment_config)" || fail "cannot encode deployment metadata"
   python3 "${SCRIPT_DIR}/dflash_bench.py" \
     --base-url "$BASE_URL" \
     --model "$SERVED_MODEL" \
     --repeats "$REPEATS" \
     --max-tokens "$MAX_TOKENS" \
     --timeout "$REQUEST_TIMEOUT" \
-    --results "$RESULTS_DIR"
+    --results "$RESULTS_DIR" \
+    --deployment-config "$deployment_json"
 }
 
 show_status() {
@@ -321,6 +404,7 @@ validate_positive_integer POLL_INTERVAL "$POLL_INTERVAL"
 validate_positive_integer REPEATS "$REPEATS"
 validate_positive_integer MAX_TOKENS "$MAX_TOKENS"
 validate_positive_integer REQUEST_TIMEOUT "$REQUEST_TIMEOUT"
+validate_positive_integer MIN_FREE_GIB "$MIN_FREE_GIB"
 [[ "$MEM_FRACTION" =~ ^0?\.[0-9]*[1-9][0-9]*$ ]] || {
   fail "MEM_FRACTION must satisfy 0 < MEM_FRACTION < 1"
 }
@@ -340,7 +424,7 @@ case "$COMMAND" in
     ;;
   logs)
     resolve_owned_container || fail "container $CONTAINER_NAME does not exist"
-    docker logs "$RESOLVED_CONTAINER_ID" 2>&1 | tee "$LOG_FILE"
+    capture_current_logs | tee "$LOG_FILE"
     ;;
   stop)
     resolve_owned_container || fail "container $CONTAINER_NAME does not exist"

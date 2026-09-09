@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from math import isfinite
 from pathlib import Path
 from statistics import median
+import signal
 import sys
 import time
 from typing import Any
@@ -151,6 +153,25 @@ def write_json(path: Path, value: object) -> None:
         json.dumps(value, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+@contextmanager
+def _request_deadline(timeout_s: float):
+    """Interrupt even a blocked HTTP read on the Linux CLI's main thread."""
+    def expired(signum, frame):
+        raise TimeoutError(f"whole-request deadline exceeded after {timeout_s:g}s")
+
+    previous_handler = signal.signal(signal.SIGALRM, expired)
+    started = time.monotonic()
+    previous_timer = signal.setitimer(signal.ITIMER_REAL, timeout_s)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_timer[0]:
+            remaining = max(0.000001, previous_timer[0] - (time.monotonic() - started))
+            signal.setitimer(signal.ITIMER_REAL, remaining, previous_timer[1])
 
 
 def request_completion(
@@ -309,17 +330,29 @@ def request_completion(
 
     raw_frame = bytearray()
     try:
-        with urlopen(request, timeout=timeout_s) as response:
+        with _request_deadline(timeout_s), urlopen(request, timeout=timeout_s) as response:
             try:
-                for raw_line in response:
-                    raw_frame.extend(raw_line)
-                    if raw_line.rstrip(b"\r\n"):
-                        continue
-                    complete_frame = bytes(raw_frame)
-                    raw_frame.clear()
-                    if record_frame(complete_frame):
-                        saw_done = True
+                line_start = 0
+                while not saw_done:
+                    # read1 returns available bytes, including unfinished lines.
+                    # readline can retain those bytes internally until it times out.
+                    chunk = response.read1(65536)
+                    if not chunk:
                         break
+                    raw_frame.extend(chunk)
+                    while (newline := raw_frame.find(b"\n", line_start)) >= 0:
+                        line_end = newline + 1
+                        raw_line = raw_frame[line_start:line_end]
+                        if raw_line.rstrip(b"\r\n"):
+                            line_start = line_end
+                            continue
+                        complete_frame = bytes(raw_frame[:line_end])
+                        del raw_frame[:line_end]
+                        line_start = 0
+                        if record_frame(complete_frame):
+                            saw_done = True
+                            raw_frame.clear()
+                            break
             finally:
                 if raw_frame:
                     record_frame(bytes(raw_frame), complete=False)
@@ -361,6 +394,7 @@ def run_benchmark(
     max_tokens: int,
     output_dir: Path,
     timeout_s: int = DEFAULT_TIMEOUT_S,
+    deployment_config: dict | None = None,
 ) -> dict:
     """Warm the endpoint, persist measured runs, and return their summary."""
     if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats <= 0:
@@ -389,19 +423,34 @@ def run_benchmark(
         "stream": True,
         "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"enable_thinking": False},
+        "deployment": deployment_config,
     }
     write_json(output_dir / "config.json", config)
 
-    warmup, warmup_elapsed_s = request_completion(
-        base_url, model, BENCHMARK_PROMPT, 128, timeout_s
-    )
-    _, _, warmup_timings, _ = _captured_response(warmup)
-    qualify_response(
-        warmup,
-        warmup_elapsed_s,
-        ttft_s=warmup_timings.get("ttft_s"),
-        generation_elapsed_s=warmup_timings.get("generation_elapsed_s"),
-    )
+    warmup_evidence = {}
+    try:
+        warmup, warmup_elapsed_s = request_completion(
+            base_url, model, BENCHMARK_PROMPT, 128, timeout_s
+        )
+        response, events, timings, terminal = _captured_response(warmup)
+        warmup_evidence = {
+            "response": response, "events": events, "timings": timings,
+            "terminal_received": terminal,
+        }
+        qualify_response(
+            response,
+            warmup_elapsed_s,
+            ttft_s=timings.get("ttft_s"),
+            generation_elapsed_s=timings.get("generation_elapsed_s"),
+        )
+    except (OSError, ValueError) as error:
+        if isinstance(error, CompletionEvidenceError):
+            warmup_evidence = error.evidence
+        write_json(output_dir / "warmup-error.json", {
+            "stage": "warmup", "status": "error", "error": str(error),
+            "metrics": None, **warmup_evidence,
+        })
+        raise
 
     runs = []
     for number in range(1, repeats + 1):
@@ -483,6 +532,10 @@ def main(argv: list[str] | None = None) -> int:
         "--timeout", type=_positive_cli_integer, default=DEFAULT_TIMEOUT_S
     )
     parser.add_argument("--results", type=Path, default=Path("results-dflash2"))
+    parser.add_argument(
+        "--deployment-config", type=json.loads,
+        help="non-secret deployment JSON supplied by run-dflash2.sh",
+    )
     args = parser.parse_args(argv)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -495,6 +548,7 @@ def main(argv: list[str] | None = None) -> int:
             args.max_tokens,
             output_dir,
             timeout_s=args.timeout,
+            deployment_config=args.deployment_config,
         )
     except (OSError, ValueError) as error:
         print(f"benchmark failed: {error}", file=sys.stderr)

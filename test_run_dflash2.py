@@ -23,6 +23,12 @@ ENVIRONMENT_CONTROLS = {
     "HF_CACHE",
     "LOG_FILE",
     "RESULTS_DIR",
+    "FAILURES_DIR",
+    "MIN_FREE_GIB",
+    "DF_CALLS",
+    "FAKE_CACHE_FREE_KIB",
+    "FAKE_DOCKER_FREE_KIB",
+    "FAKE_DOCKER_ROOT",
     "DOCKER_CALLS",
     "CURL_CALLS",
     "PYTHON_CALLS",
@@ -153,7 +159,7 @@ class LauncherContractTests(unittest.TestCase):
             '  "image inspect") [ "${FAKE_IMAGE_EXISTS:-0}" = 1 ] ;;\n'
             '  "run -d") touch "$CONTAINER_STATE"; echo fake-container-id ;;\n'
             '  "rm -f") rm -f "$CONTAINER_STATE" ;;\n'
-            '  "info --format") echo \"{\\\"nvidia\\\":{}}\" ;;\n'
+            '  "info --format") printf "%s\\n" "$FAKE_DOCKER_ROOT" ;;\n'
             "  *)\n"
             '    case "$1" in\n'
             "      inspect)\n"
@@ -173,6 +179,19 @@ class LauncherContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         docker.chmod(0o755)
+
+        disk_free = temp_path / "df"
+        disk_free.write_text(
+            "#!/bin/sh\n"
+            'for path in "$@"; do :; done\n'
+            'printf "%s\\n" "$path" >> "$DF_CALLS"\n'
+            'if [ "$path" = "$HF_CACHE" ]; then available="$FAKE_CACHE_FREE_KIB"; '
+            'else available="$FAKE_DOCKER_FREE_KIB"; fi\n'
+            'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"\n'
+            'printf "testfs 104857600 0 %s 0%% /test\\n" "$available"\n',
+            encoding="utf-8",
+        )
+        disk_free.chmod(0o755)
 
         curl = temp_path / "curl"
         curl.write_text(
@@ -211,6 +230,10 @@ class LauncherContractTests(unittest.TestCase):
             HF_CACHE=str(temp_path / "huggingface"),
             LOG_FILE=str(temp_path / "sglang.log"),
             RESULTS_DIR=str(temp_path / "results"),
+            DF_CALLS=str(temp_path / "df-calls"),
+            FAKE_CACHE_FREE_KIB="83886080",
+            FAKE_DOCKER_FREE_KIB="83886080",
+            FAKE_DOCKER_ROOT=str(temp_path / "docker-storage"),
             STARTUP_TIMEOUT="2",
             POLL_INTERVAL="1",
             FAKE_CONTAINER_ID=CONTAINER_ID,
@@ -354,6 +377,53 @@ class LauncherContractTests(unittest.TestCase):
             self.assertFalse(
                 any(call[:2] == ["run", "-d"] for call in self._calls(docker_calls))
             )
+
+    def test_insufficient_disk_space_prevents_image_pull_and_container_run(self):
+        for variable, path_name in (
+            ("FAKE_CACHE_FREE_KIB", "huggingface"),
+            ("FAKE_DOCKER_FREE_KIB", "docker-storage"),
+        ):
+            with self.subTest(filesystem=path_name), tempfile.TemporaryDirectory() as temp:
+                temp_path = Path(temp)
+                env, docker_calls, _, _ = self._fake_runtime(temp_path, **{variable: "72351744"})
+                result = subprocess.run([SCRIPT, "start"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, "69 GiB incorrectly passed disk preflight")
+                self.assertIn(str(temp_path / path_name), result.stderr)
+                self.assertIn("required=70", result.stderr)
+                self.assertIn("available=69", result.stderr)
+                self.assertFalse(any(call[0] in {"pull", "run"} for call in self._calls(docker_calls)))
+
+    def test_disk_preflight_accepts_threshold_and_explicit_override(self):
+        for override, available in ((None, "73400320"), ("71", "74448896")):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temp:
+                temp_path = Path(temp)
+                env, _, _, _ = self._fake_runtime(temp_path, FAKE_CACHE_FREE_KIB=available, FAKE_DOCKER_FREE_KIB=available)
+                if override is not None:
+                    env["MIN_FREE_GIB"] = override
+                result = subprocess.run([SCRIPT, "start"], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((temp_path / "df-calls").exists(), "no disk preflight was performed")
+                self.assertEqual((temp_path / "df-calls").read_text().splitlines(), [env["HF_CACHE"], env["FAKE_DOCKER_ROOT"]])
+
+    def test_invalid_disk_override_fails_before_docker_access(self):
+        for value in ("0", "-1", "1.5", "abc", "07", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp:
+                env, docker_calls, _, _ = self._fake_runtime(Path(temp), MIN_FREE_GIB=value)
+                result = subprocess.run([SCRIPT, "start"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MIN_FREE_GIB", result.stderr)
+                self.assertEqual(self._calls(docker_calls), [])
+
+    def test_higher_disk_override_prevents_download_at_default_threshold(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, docker_calls, _, _ = self._fake_runtime(
+                Path(temp), MIN_FREE_GIB="71", FAKE_CACHE_FREE_KIB="73400320"
+            )
+            result = subprocess.run([SCRIPT, "start"], env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("required=71", result.stderr)
+            self.assertIn("available=70", result.stderr)
+            self.assertFalse(any(call[0] in {"pull", "run"} for call in self._calls(docker_calls)))
 
     def test_start_fails_when_dflash_log_marker_is_missing(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -570,8 +640,11 @@ class LauncherContractTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0, result.stderr)
+            benchmark_calls = self._calls(python_calls)
+            self.assertEqual(len(benchmark_calls), 1)
+            self.assertEqual(benchmark_calls[0][-2], "--deployment-config")
             self.assertEqual(
-                self._calls(python_calls),
+                [benchmark_calls[0][:-2]],
                 [
                     [
                         str(Path(SCRIPT).with_name("dflash_bench.py")),
@@ -590,6 +663,74 @@ class LauncherContractTests(unittest.TestCase):
                     ]
                 ],
             )
+
+    def test_failed_startup_preserves_current_logs_and_nonsecret_configuration(self):
+        cases = (
+            ("missing-config", {"FAKE_DOCKER_LOGS": "Initialized DFLASH draft runner"}, "configuration marker"),
+            ("missing-init", {"FAKE_DOCKER_LOGS": "speculative_algorithm='DFLASH'"}, "draft runner marker"),
+            ("capture-error", {"FAKE_DOCKER_LOG_STATUS": "1"}, "log capture failed"),
+            ("startup-exit", {"FAKE_HEALTH_STATUS": "1", "FAKE_RUNNING": "false"}, "exited during startup"),
+            ("startup-timeout", {"FAKE_HEALTH_STATUS": "1", "STARTUP_TIMEOUT": "1"}, "startup timed out"),
+        )
+        for label, overrides, message in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                temp_path = Path(temp)
+                env, _, _, _ = self._fake_runtime(temp_path, **overrides)
+                env["HF_TOKEN"] = "hf_private_test_value"
+                env["SERVICE_API_KEY"] = "private-service-key"
+                env["FAKE_DOCKER_LOGS"] += (
+                    "\ncurrent-failure-evidence\nHF_TOKEN=hf_private_test_value"
+                    "\nSERVICE_API_KEY=private-service-key"
+                    "\nAuthorization: Bearer private-header-value"
+                )
+                stale_log = temp_path / "sglang.log"
+                stale_log.write_text("old verified log\n")
+                result = subprocess.run(
+                    [SCRIPT, "start"], env=env, text=True, capture_output=True, timeout=5
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                failures = list((temp_path / "results" / "failures").glob("*"))
+                self.assertEqual(len(failures), 1, "failure evidence was not archived")
+                self.assertRegex(failures[0].name, r"^\d{8}T\d{6}")
+                self.assertIn(str(failures[0]), result.stderr)
+                saved_log = (failures[0] / "container.log").read_text()
+                self.assertIn("current-failure-evidence", saved_log)
+                self.assertNotIn("old verified log", saved_log)
+                config = json.loads((failures[0] / "deployment.json").read_text())
+                self.assertEqual(config["image"], IMAGE)
+                self.assertEqual(config["server_args"], self._server_command())
+                self.assertEqual(config["memory_fraction"], 0.8)
+                failure = json.loads((failures[0] / "failure.json").read_text())
+                self.assertIn(message, failure["reason"])
+                self.assertEqual(failure["log_capture_status"], int(env["FAKE_DOCKER_LOG_STATUS"]))
+                for path in failures[0].iterdir():
+                    contents = path.read_text()
+                    for secret in ("hf_private_test_value", "private-service-key", "private-header-value"):
+                        self.assertNotIn(secret, contents)
+                self.assertEqual(stale_log.read_text(), "old verified log\n")
+                self.assertEqual(list(temp_path.glob("sglang.log.tmp.*")), [])
+
+    def test_benchmark_receives_effective_memory_override_and_deployment_pins(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            payload = self._inspect_payload(temp_path)
+            payload[0]["Config"]["Cmd"] = self._server_command("0.90")
+            env, _, _, python_calls = self._fake_runtime(
+                temp_path, FAKE_CONTAINER_EXISTS="1", MEM_FRACTION="0.90",
+                FAKE_INSPECT_JSON=json.dumps(payload), HF_TOKEN="hf_never_record_this",
+            )
+            result = subprocess.run([SCRIPT, "test"], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = self._calls(python_calls)[0]
+            self.assertIn("--deployment-config", args, "effective deployment configuration was omitted")
+            config = json.loads(args[args.index("--deployment-config") + 1])
+            self.assertEqual(config["memory_fraction"], 0.9)
+            self.assertEqual(config["image"], IMAGE)
+            self.assertEqual(config["container_id"], CONTAINER_ID)
+            self.assertEqual(config["server_args"], self._server_command("0.90"))
+            self.assertIn("127.0.0.1:8888:30000", config["docker_args"])
+            self.assertNotIn("hf_never_record_this", json.dumps(config))
 
     def test_stop_removes_owned_container(self):
         with tempfile.TemporaryDirectory() as temp:

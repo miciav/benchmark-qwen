@@ -1,5 +1,7 @@
 import json
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 from pathlib import Path
 import tempfile
 import threading
@@ -82,6 +84,7 @@ class HttpBenchmarkTests(unittest.TestCase):
         self.requests = []
         self.config_seen = []
         self.failure_mode = None
+        self.failure_request = 2
         self.output_dir = None
         owner = self
 
@@ -101,6 +104,34 @@ class HttpBenchmarkTests(unittest.TestCase):
                 )
                 owner.config_seen.append((owner.output_dir / "config.json").exists())
                 owner.requests.append((body, existing_runs))
+
+                if request_number == owner.failure_request and owner.failure_mode in {
+                    "trickle", "stall"
+                }:
+                    prefix = (
+                        b'data: {"choices":[{"index":0,"delta":{"content":"partial code"}}]}\n\n'
+                        b'data: {"unfinished":'
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        if owner.failure_mode == "stall":
+                            time.sleep(0.6)
+                        self.wfile.write(prefix)
+                        self.wfile.flush()
+                        if owner.failure_mode == "trickle":
+                            for _ in range(20):
+                                time.sleep(0.1)
+                                self.wfile.write(b" ")
+                                self.wfile.flush()
+                        else:
+                            time.sleep(2)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    self.close_connection = True
+                    return
 
                 code = (
                     "```python\n"
@@ -172,22 +203,22 @@ class HttpBenchmarkTests(unittest.TestCase):
                     },
                 ]
                 terminal = True
-                if request_number == 2 and owner.failure_mode == "interrupted":
+                if request_number == owner.failure_request and owner.failure_mode == "interrupted":
                     events = events[:-1]
                     terminal = False
-                elif request_number == 2 and owner.failure_mode == "malformed":
+                elif request_number == owner.failure_request and owner.failure_mode == "malformed":
                     events = events[:2]
                     terminal = False
-                elif request_number == 2 and owner.failure_mode == "missing_usage":
+                elif request_number == owner.failure_request and owner.failure_mode == "missing_usage":
                     events = events[:-1]
-                elif request_number == 2 and owner.failure_mode == "quality":
+                elif request_number == owner.failure_request and owner.failure_mode == "quality":
                     events[2]["choices"][0]["delta"]["content"] = ""
                     events[3]["choices"][0]["delta"]["content"] = ""
 
                 frames = "".join(
                     f"data: {json.dumps(event)}\n\n" for event in events
                 )
-                if request_number == 2 and owner.failure_mode == "malformed":
+                if request_number == owner.failure_request and owner.failure_mode == "malformed":
                     frames += 'data: {"broken"\n\n'
                 if terminal:
                     frames += "data: [DONE]\n\n"
@@ -223,6 +254,7 @@ class HttpBenchmarkTests(unittest.TestCase):
             )
 
             self.assertEqual(len(self.requests), 4)
+            self.assertFalse((self.output_dir / "warmup-error.json").exists())
             self.assertTrue((self.output_dir / "config.json").exists())
             self.assertEqual(self.config_seen, [True, True, True, True])
             for body, _ in self.requests:
@@ -350,6 +382,89 @@ class HttpBenchmarkTests(unittest.TestCase):
         self.assertEqual(
             artifact["response"]["choices"][0]["message"]["content"], ""
         )
+
+    def _assert_deadline_preserves_evidence(self, mode):
+        self.failure_mode = mode
+        with tempfile.TemporaryDirectory() as temp:
+            self.output_dir = Path(temp)
+            output = io.StringIO()
+            started = time.monotonic()
+            with redirect_stdout(output), redirect_stderr(output):
+                status = dflash_bench.main([
+                    "--base-url", f"http://127.0.0.1:{self.server.server_port}",
+                    "--repeats", "1", "--timeout", "1", "--results", temp,
+                ])
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 1)
+            self.assertLess(elapsed, 1.4, output.getvalue())
+            self.assertIn("whole-request deadline", output.getvalue())
+            artifact = json.loads(next(Path(temp).glob("*/run-01.json")).read_text())
+            self.assertEqual(artifact["response"]["choices"][0]["message"]["content"], "partial code")
+            self.assertFalse(artifact["terminal_received"])
+            self.assertFalse(artifact["events"][-1]["complete"])
+            self.assertTrue(artifact["events"][-1]["raw"].startswith('data: {"unfinished":'))
+            self.assertIn("raw_base64", artifact["events"][-1])
+            self.assertGreater(artifact["timings"]["ttft_s"], 0)
+            self.assertGreaterEqual(artifact["timings"]["total_elapsed_s"], 0.95)
+            self.assertLess(artifact["timings"]["total_elapsed_s"], 1.3)
+
+    def test_whole_request_deadline_interrupts_slow_trickling(self):
+        self._assert_deadline_preserves_evidence("trickle")
+
+    def test_whole_request_deadline_interrupts_stalled_partial_line(self):
+        self._assert_deadline_preserves_evidence("stall")
+
+    def test_failed_warmup_preserves_stream_and_quality_failure_evidence(self):
+        self.failure_request = 1
+        for mode, message, terminal in (
+            ("malformed", "Expecting.*delimiter", False),
+            ("quality", "non-empty generated content", True),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                self.failure_mode = mode
+                self.requests.clear()
+                self.output_dir = Path(temp)
+                with self.assertRaisesRegex(ValueError, message):
+                    dflash_bench.run_benchmark(
+                        f"http://127.0.0.1:{self.server.server_port}",
+                        "test-model", 1, 64, self.output_dir,
+                    )
+                path = self.output_dir / "warmup-error.json"
+                self.assertTrue(path.exists(), "failed warmup evidence was discarded")
+                artifact = json.loads(path.read_text())
+                self.assertEqual(artifact["stage"], "warmup")
+                self.assertEqual(artifact["status"], "error")
+                self.assertIs(artifact["terminal_received"], terminal)
+                self.assertTrue(artifact["events"])
+                self.assertIn("raw_base64", artifact["events"][-1])
+                self.assertGreater(artifact["timings"]["total_elapsed_s"], 0)
+                self.assertEqual(len(self.requests), 1)
+                self.assertFalse(list(self.output_dir.glob("run-*.json")))
+                self.assertFalse((self.output_dir / "summary.json").exists())
+
+    def test_cli_persists_explicit_deployment_metadata_in_benchmark_config(self):
+        deployment = {
+            "image": "sglang@sha256:fixed-image",
+            "container_id": "owned-container-id",
+            "memory_fraction": 0.9,
+            "server_args": ["--revision", "target-pin", "--speculative-draft-model-revision", "draft-pin", "--mem-fraction-static", "0.90"],
+            "docker_args": ["--gpus", "all", "--ipc=host"],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            self.output_dir = Path(temp)
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                try:
+                    status = dflash_bench.main([
+                        "--base-url", f"http://127.0.0.1:{self.server.server_port}",
+                        "--repeats", "1", "--results", temp,
+                        "--deployment-config", json.dumps(deployment),
+                    ])
+                except SystemExit as error:
+                    status = error.code
+            self.assertEqual(status, 0, output.getvalue())
+            config = json.loads(next(Path(temp).glob("*/config.json")).read_text())
+            self.assertEqual(config["deployment"], deployment)
 
 
 if __name__ == "__main__":
