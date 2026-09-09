@@ -138,6 +138,40 @@ cd ~/benchmark-qwen
 ./run-dflash2.sh stop
 ```
 
+Per usare la stessa configurazione DFlash2 direttamente con Claude Code:
+
+```bash
+cd ~/benchmark-qwen
+./run-claude-dflash2.sh
+
+# Riprende una sessione Claude Code; il separatore -- passa gli argomenti al client.
+./run-claude-dflash2.sh -- --continue
+```
+
+Il launcher avvia o riusa `run-dflash2.sh`, quindi collega Claude Code alla Messages
+API SGLang locale. Dichiara la finestra nativa da **262144 token** tramite
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` e lascia a Claude Code il calcolo della
+auto-compaction. Non imposta `CLAUDE_CODE_MAX_OUTPUT_TOKENS`: per questo modello
+personalizzato Claude Code 2.1.266 usa il proprio default di **32000 token**, già
+conteggiato dentro la finestra complessiva. La configurazione del client è isolata in
+`~/.claude-qwen-dflash2`.
+
+L'effort predefinito è `medium`. È intenzionale: il default `high` di Claude Code non
+è accettato dal chat template Qwen3.8, che supporta `low`, `medium` e `xhigh`. Si può
+scegliere un altro valore supportato o limitare esplicitamente contesto/output:
+
+```bash
+QWEN_CLAUDE_EFFORT=xhigh ./run-claude-dflash2.sh
+QWEN_CLAUDE_CONTEXT_TOKENS=200000 QWEN_CLAUDE_MAX_OUTPUT_TOKENS=16384 \
+  ./run-claude-dflash2.sh
+```
+
+`QWEN_CLAUDE_CONTEXT_TOKENS` non può superare i 262144 token nativi. Il server resta
+attivo alla chiusura; usare `--cleanup` per fermarlo oppure `--server-only` per caricare
+soltanto il modello. `--bare` avvia Claude Code senza le personalizzazioni utente. Il
+messaggio diagnostico `claude-code:unrecognized_model` è atteso per l'ID Qwen
+personalizzato e non indica un errore della richiesta.
+
 I comandi disponibili sono `start`, `test`, `status`, `logs` e `stop`. `start` avvia
 il container nominato e attende health, modello servito e inizializzazione DFlash2;
 `test` esegue il client benchmark e lascia il server residente (server remains resident after `test`); `status` ripete i
