@@ -1,12 +1,25 @@
-"""Pure response qualification and metric helpers for the DFlash benchmark."""
+"""Streamed HTTP benchmark client and response metrics for DFlash."""
 
 from __future__ import annotations
 
+import argparse
+from datetime import datetime, timezone
 import json
 from math import isfinite
 from pathlib import Path
 from statistics import median
+import sys
+import time
 from typing import Any
+from urllib.request import Request, urlopen
+
+
+BENCHMARK_PROMPT = """Write a complete Python implementation of an immutable interval set supporting
+union, intersection, difference, membership, and normalization. Include type
+hints, docstrings, complexity notes, and executable unittest tests. Return only
+one Python code block."""
+SYSTEM_PROMPT = "You are a precise coding assistant."
+DEFAULT_TIMEOUT_S = 600
 
 
 def is_repetitive(text: str) -> bool:
@@ -92,10 +105,26 @@ def summarize_runs(runs: list[dict]) -> dict:
     if any(not isinstance(run, dict) or run.get("valid") is not True for run in runs):
         raise ValueError("all runs must be valid")
     end_to_end = [run.get("end_to_end_tok_s") for run in runs]
-    if any(not isinstance(rate, (int, float)) or not isfinite(rate) or rate <= 0 for rate in end_to_end):
+    if any(
+        not isinstance(rate, (int, float))
+        or isinstance(rate, bool)
+        or not isfinite(rate)
+        or rate <= 0
+        for rate in end_to_end
+    ):
         raise ValueError("all runs require a positive end-to-end rate")
-    decode = [run.get("decode_tok_s") for run in runs if run.get("decode_tok_s") is not None]
-    if any(not isinstance(rate, (int, float)) or not isfinite(rate) or rate <= 0 for rate in decode):
+    decode = [
+        run.get("decode_tok_s")
+        for run in runs
+        if run.get("decode_tok_s") is not None
+    ]
+    if any(
+        not isinstance(rate, (int, float))
+        or isinstance(rate, bool)
+        or not isfinite(rate)
+        or rate <= 0
+        for rate in decode
+    ):
         raise ValueError("decode rates must be positive")
     if decode and len(decode) != len(runs):
         raise ValueError("all runs must provide decode rates")
@@ -113,3 +142,261 @@ def write_json(path: Path, value: object) -> None:
         json.dumps(value, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def request_completion(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    timeout_s: int,
+) -> tuple[dict, float]:
+    """Request one streamed completion and return its normalized response and time.
+
+    The returned response has private ``_benchmark_events`` and
+    ``_benchmark_timings`` fields so callers can preserve the full parsed SSE
+    evidence without using event count as a token estimate.
+    """
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    request = Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+        method="POST",
+    )
+
+    started = time.monotonic()
+    parsed_events: list[dict] = []
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    response_id = None
+    response_model = model
+    finish_reason = None
+    usage = None
+    ttft_s = None
+    saw_done = False
+
+    with urlopen(request, timeout=timeout_s) as response:
+        data_lines: list[str] = []
+        for raw_line in response:
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+                continue
+            if line or not data_lines:
+                continue
+
+            data = "\n".join(data_lines)
+            data_lines.clear()
+            if data == "[DONE]":
+                saw_done = True
+                break
+            event = json.loads(data)
+            if not isinstance(event, dict):
+                raise ValueError("SSE event must contain a JSON object")
+            event_elapsed_s = time.monotonic() - started
+            parsed_events.append({"elapsed_s": event_elapsed_s, "data": event})
+            response_id = event.get("id", response_id)
+            response_model = event.get("model", response_model)
+            if event.get("usage") is not None:
+                usage = event["usage"]
+
+            choices = event.get("choices", [])
+            if not isinstance(choices, list):
+                raise ValueError("SSE choices must be a list")
+            for choice in choices:
+                if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                    continue
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise ValueError("SSE choice delta must be an object")
+                content = delta.get("content")
+                reasoning = delta.get("reasoning_content")
+                if content is not None and not isinstance(content, str):
+                    raise ValueError("assistant content delta must be text")
+                if reasoning is not None and not isinstance(reasoning, str):
+                    raise ValueError("assistant reasoning delta must be text")
+                if ttft_s is None and (content or reasoning):
+                    ttft_s = event_elapsed_s
+                if content:
+                    content_parts.append(content)
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
+
+    total_elapsed_s = time.monotonic() - started
+    if not saw_done:
+        raise ValueError("stream ended before [DONE]")
+    if ttft_s is None:
+        raise ValueError("stream contained no non-empty assistant delta")
+    generation_elapsed_s = total_elapsed_s - ttft_s
+    if generation_elapsed_s <= 0:
+        raise ValueError("generation elapsed time must be positive")
+
+    normalized = {
+        "id": response_id,
+        "object": "chat.completion",
+        "model": response_model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(content_parts),
+                    "reasoning_content": "".join(reasoning_parts),
+                },
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": usage,
+        "_benchmark_events": parsed_events,
+        "_benchmark_timings": {
+            "total_elapsed_s": total_elapsed_s,
+            "ttft_s": ttft_s,
+            "generation_elapsed_s": generation_elapsed_s,
+        },
+    }
+    return normalized, total_elapsed_s
+
+
+def _captured_response(payload: dict) -> tuple[dict, list[dict], dict]:
+    response = {
+        key: value for key, value in payload.items() if not key.startswith("_benchmark_")
+    }
+    return (
+        response,
+        payload.get("_benchmark_events", []),
+        payload.get("_benchmark_timings", {}),
+    )
+
+
+def run_benchmark(
+    base_url: str,
+    model: str,
+    repeats: int,
+    max_tokens: int,
+    output_dir: Path,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict:
+    """Warm the endpoint, persist measured runs, and return their summary."""
+    if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats <= 0:
+        raise ValueError("repeats must be a positive integer")
+    if (
+        not isinstance(max_tokens, int)
+        or isinstance(max_tokens, bool)
+        or max_tokens <= 0
+    ):
+        raise ValueError("max_tokens must be a positive integer")
+    if (
+        not isinstance(timeout_s, int)
+        or isinstance(timeout_s, bool)
+        or timeout_s <= 0
+    ):
+        raise ValueError("timeout must be a positive integer")
+
+    output_dir = Path(output_dir)
+    config = {
+        "base_url": base_url,
+        "model": model,
+        "repeats": repeats,
+        "max_tokens": max_tokens,
+        "timeout_s": timeout_s,
+        "prompt": BENCHMARK_PROMPT,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    write_json(output_dir / "config.json", config)
+
+    warmup, warmup_elapsed_s = request_completion(
+        base_url, model, BENCHMARK_PROMPT, 128, timeout_s
+    )
+    _, _, warmup_timings = _captured_response(warmup)
+    qualify_response(
+        warmup,
+        warmup_elapsed_s,
+        ttft_s=warmup_timings.get("ttft_s"),
+        generation_elapsed_s=warmup_timings.get("generation_elapsed_s"),
+    )
+
+    runs = []
+    for number in range(1, repeats + 1):
+        payload, elapsed_s = request_completion(
+            base_url, model, BENCHMARK_PROMPT, max_tokens, timeout_s
+        )
+        response, events, timings = _captured_response(payload)
+        metrics = qualify_response(
+            response,
+            elapsed_s,
+            ttft_s=timings.get("ttft_s"),
+            generation_elapsed_s=timings.get("generation_elapsed_s"),
+        )
+        write_json(
+            output_dir / f"run-{number:02d}.json",
+            {
+                "run": number,
+                "response": response,
+                "events": events,
+                "timings": timings,
+                "metrics": metrics,
+            },
+        )
+        runs.append(metrics)
+
+    summary = summarize_runs(runs)
+    summary["run_metrics"] = runs
+    write_json(output_dir / "summary.json", summary)
+    return summary
+
+
+def _positive_cli_integer(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Benchmark a DFlash chat endpoint")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8888")
+    parser.add_argument("--model", default="qwen3.8-27b-dflash2")
+    parser.add_argument("--repeats", type=_positive_cli_integer, default=3)
+    parser.add_argument("--max-tokens", type=_positive_cli_integer, default=512)
+    parser.add_argument(
+        "--timeout", type=_positive_cli_integer, default=DEFAULT_TIMEOUT_S
+    )
+    parser.add_argument("--results", type=Path, default=Path("results-dflash2"))
+    args = parser.parse_args(argv)
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    output_dir = args.results / timestamp
+    try:
+        summary = run_benchmark(
+            args.base_url,
+            args.model,
+            args.repeats,
+            args.max_tokens,
+            output_dir,
+            timeout_s=args.timeout,
+        )
+    except (OSError, ValueError) as error:
+        print(f"benchmark failed: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({"results": str(output_dir), **summary}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

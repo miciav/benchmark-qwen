@@ -1,6 +1,9 @@
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 
 import dflash_bench
@@ -36,7 +39,10 @@ class MetricTests(unittest.TestCase):
             with self.subTest(text=text[:10]):
                 with self.assertRaises(ValueError):
                     dflash_bench.qualify_response(
-                        {"choices": [{"message": {"content": text}}]},
+                        {
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"completion_tokens": 120},
+                        },
                         2.0,
                     )
 
@@ -56,6 +62,10 @@ class MetricTests(unittest.TestCase):
             dflash_bench.summarize_runs([])
         with self.assertRaises(ValueError):
             dflash_bench.summarize_runs([{"valid": False}])
+        with self.assertRaisesRegex(ValueError, "end-to-end"):
+            dflash_bench.summarize_runs(
+                [{"valid": True, "end_to_end_tok_s": True, "decode_tok_s": 2.0}]
+            )
 
     def test_write_json_uses_utf8_indentation_and_trailing_newline(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -65,6 +75,209 @@ class MetricTests(unittest.TestCase):
             self.assertTrue(raw.endswith(b"\n"))
             self.assertIn(b"\n  \"message\"", raw)
             self.assertEqual(json.loads(raw), {"message": "café", "items": [1, 2]})
+
+
+class HttpBenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        self.requests = []
+        self.config_seen = []
+        self.output_dir = None
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                if self.path != "/v1/chat/completions":
+                    self.send_error(404)
+                    return
+                body = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+                )
+                request_number = len(owner.requests) + 1
+                existing_runs = sorted(
+                    path.name for path in owner.output_dir.glob("run-*.json")
+                )
+                owner.config_seen.append((owner.output_dir / "config.json").exists())
+                owner.requests.append((body, existing_runs))
+
+                code = (
+                    "```python\n"
+                    "class IntervalSet:\n"
+                    '    """An immutable normalized interval set."""\n'
+                    "    def __contains__(self, value: int) -> bool:\n"
+                    "        return False\n"
+                    "```"
+                )
+                events = [
+                    {
+                        "id": f"chatcmpl-{request_number}",
+                        "object": "chat.completion.chunk",
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": ""},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": f"chatcmpl-{request_number}",
+                        "object": "chat.completion.chunk",
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"reasoning_content": "Plan intervals."},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": f"chatcmpl-{request_number}",
+                        "object": "chat.completion.chunk",
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": code[:40]},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": f"chatcmpl-{request_number}",
+                        "object": "chat.completion.chunk",
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": code[40:]},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                    {
+                        "id": f"chatcmpl-{request_number}",
+                        "object": "chat.completion.chunk",
+                        "model": "test-model",
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 10 + request_number,
+                            "total_tokens": 30 + request_number,
+                        },
+                    },
+                ]
+                frames = "".join(
+                    f"data: {json.dumps(event)}\n\n" for event in events
+                ) + "data: [DONE]\n\n"
+                encoded = frames.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                for frame in encoded.splitlines(keepends=True):
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                    time.sleep(0.001)
+
+            def log_message(self, format, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def test_run_benchmark_streams_warmup_and_persists_measured_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.output_dir = Path(temp)
+            base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+            summary = dflash_bench.run_benchmark(
+                base_url, "test-model", 3, 64, self.output_dir
+            )
+
+            self.assertEqual(len(self.requests), 4)
+            self.assertTrue((self.output_dir / "config.json").exists())
+            self.assertEqual(self.config_seen, [True, True, True, True])
+            for body, _ in self.requests:
+                self.assertIs(body["stream"], True)
+                self.assertEqual(body["stream_options"], {"include_usage": True})
+                self.assertEqual(
+                    body["chat_template_kwargs"], {"enable_thinking": False}
+                )
+                self.assertEqual(body["model"], "test-model")
+                self.assertEqual(body["temperature"], 0)
+                self.assertEqual(
+                    body["messages"],
+                    [
+                        {
+                            "role": "system",
+                            "content": "You are a precise coding assistant.",
+                        },
+                        {"role": "user", "content": dflash_bench.BENCHMARK_PROMPT},
+                    ],
+                )
+            self.assertEqual(self.requests[0][0]["max_tokens"], 128)
+            self.assertEqual(
+                [request[0]["max_tokens"] for request in self.requests[1:]],
+                [64, 64, 64],
+            )
+            self.assertEqual(self.requests[1][1], [])
+            self.assertEqual(self.requests[2][1], ["run-01.json"])
+            self.assertEqual(
+                self.requests[3][1], ["run-01.json", "run-02.json"]
+            )
+
+            run_paths = [
+                self.output_dir / f"run-{number:02d}.json"
+                for number in range(1, 4)
+            ]
+            runs = [json.loads(path.read_text(encoding="utf-8")) for path in run_paths]
+            for run in runs:
+                self.assertGreaterEqual(len(run["events"]), 5)
+                self.assertEqual(
+                    run["response"]["choices"][0]["message"]["role"], "assistant"
+                )
+                self.assertIn(
+                    "class IntervalSet",
+                    run["response"]["choices"][0]["message"]["content"],
+                )
+                self.assertGreater(run["timings"]["ttft_s"], 0)
+                self.assertEqual(
+                    run["timings"]["ttft_s"], run["events"][1]["elapsed_s"]
+                )
+                self.assertLess(
+                    run["timings"]["ttft_s"], run["events"][2]["elapsed_s"]
+                )
+                self.assertGreater(run["timings"]["generation_elapsed_s"], 0)
+                tokens = run["response"]["usage"]["completion_tokens"]
+                self.assertEqual(
+                    run["metrics"]["end_to_end_tok_s"],
+                    tokens / run["timings"]["total_elapsed_s"],
+                )
+                self.assertEqual(
+                    run["metrics"]["decode_tok_s"],
+                    (tokens - 1) / run["timings"]["generation_elapsed_s"],
+                )
+
+            saved_summary = json.loads(
+                (self.output_dir / "summary.json").read_text(encoding="utf-8")
+            )
+            expected_rates = sorted(
+                run["metrics"]["end_to_end_tok_s"] for run in runs
+            )
+            self.assertEqual(
+                saved_summary["median_end_to_end_tok_s"], expected_rates[1]
+            )
+            self.assertEqual(summary, saved_summary)
 
 
 if __name__ == "__main__":
