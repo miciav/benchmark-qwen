@@ -24,7 +24,7 @@ Code integration and multi-user throughput are outside this experiment.
 - Network: publish the OpenAI-compatible endpoint only on `127.0.0.1`.
 - Cache: reuse `/home/michele/.cache/huggingface`; downloads remain available
   across runs and must not overwrite the existing vLLM results.
-- Initial memory fraction: 0.85. A higher value is an explicit override after
+- Initial memory fraction: 0.80. A higher value is an explicit override after
   the baseline is stable, never an automatic fallback.
 
 ## Components
@@ -106,4 +106,3 @@ The deployment qualifies only if all of the following hold:
 Reaching 60 tok/s median is the performance target, not a promise. A lower valid
 result remains useful: the evidence should distinguish model/runtime limits from
 measurement errors or a disabled speculative path.
-
