@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import json
 from math import isfinite
@@ -20,6 +21,14 @@ hints, docstrings, complexity notes, and executable unittest tests. Return only
 one Python code block."""
 SYSTEM_PROMPT = "You are a precise coding assistant."
 DEFAULT_TIMEOUT_S = 600
+
+
+class CompletionEvidenceError(ValueError):
+    """A completion failure carrying the response evidence captured so far."""
+
+    def __init__(self, message: str, evidence: dict):
+        super().__init__(message)
+        self.evidence = evidence
 
 
 def is_repetitive(text: str) -> bool:
@@ -177,7 +186,7 @@ def request_completion(
     )
 
     started = time.monotonic()
-    parsed_events: list[dict] = []
+    frames: list[dict] = []
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     response_id = None
@@ -187,26 +196,84 @@ def request_completion(
     ttft_s = None
     saw_done = False
 
-    with urlopen(request, timeout=timeout_s) as response:
-        data_lines: list[str] = []
-        for raw_line in response:
-            line = raw_line.decode("utf-8").rstrip("\r\n")
-            if line.startswith("data:"):
-                data_lines.append(line[5:].lstrip())
-                continue
-            if line or not data_lines:
-                continue
+    def snapshot() -> tuple[dict, float]:
+        total_elapsed_s = time.monotonic() - started
+        generation_elapsed_s = (
+            total_elapsed_s - ttft_s if ttft_s is not None else None
+        )
+        normalized = {
+            "id": response_id,
+            "object": "chat.completion",
+            "model": response_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts),
+                    },
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": usage,
+            "_benchmark_events": frames,
+            "_benchmark_timings": {
+                "total_elapsed_s": total_elapsed_s,
+                "ttft_s": ttft_s,
+                "generation_elapsed_s": generation_elapsed_s,
+            },
+            "_benchmark_terminal_received": saw_done,
+        }
+        return normalized, total_elapsed_s
 
-            data = "\n".join(data_lines)
-            data_lines.clear()
-            if data == "[DONE]":
-                saw_done = True
-                break
-            event = json.loads(data)
+    def evidence_error(error: Exception) -> CompletionEvidenceError:
+        payload, _ = snapshot()
+        response, events, timings, terminal_received = _captured_response(payload)
+        return CompletionEvidenceError(
+            str(error),
+            {
+                "response": response,
+                "events": events,
+                "timings": timings,
+                "terminal_received": terminal_received,
+            },
+        )
+
+    def record_frame(raw: bytes, *, complete: bool = True) -> bool:
+        nonlocal response_id, response_model, finish_reason, usage, ttft_s
+
+        event_elapsed_s = time.monotonic() - started
+        record = {
+            "elapsed_s": event_elapsed_s,
+            "raw": raw.decode("utf-8", errors="replace"),
+            "raw_base64": base64.b64encode(raw).decode("ascii"),
+            "complete": complete,
+            "terminal": False,
+        }
+        frames.append(record)
+        if not complete:
+            return False
+
+        try:
+            decoded = raw.decode("utf-8")
+            data_lines = [
+                line[5:].lstrip()
+                for line in decoded.splitlines()
+                if line.startswith("data:")
+            ]
+            if not data_lines:
+                return False
+            data_text = "\n".join(data_lines)
+            record["data_text"] = data_text
+            if data_text == "[DONE]":
+                record["terminal"] = True
+                return True
+            event = json.loads(data_text)
             if not isinstance(event, dict):
                 raise ValueError("SSE event must contain a JSON object")
-            event_elapsed_s = time.monotonic() - started
-            parsed_events.append({"elapsed_s": event_elapsed_s, "data": event})
+            record["data"] = event
+
             response_id = event.get("id", response_id)
             response_model = event.get("model", response_model)
             if event.get("usage") is not None:
@@ -235,43 +302,47 @@ def request_completion(
                     reasoning_parts.append(reasoning)
                 if choice.get("finish_reason") is not None:
                     finish_reason = choice["finish_reason"]
+        except Exception as error:
+            record["parse_error"] = f"{type(error).__name__}: {error}"
+            raise
+        return False
 
-    total_elapsed_s = time.monotonic() - started
+    raw_frame = bytearray()
+    try:
+        with urlopen(request, timeout=timeout_s) as response:
+            try:
+                for raw_line in response:
+                    raw_frame.extend(raw_line)
+                    if raw_line.rstrip(b"\r\n"):
+                        continue
+                    complete_frame = bytes(raw_frame)
+                    raw_frame.clear()
+                    if record_frame(complete_frame):
+                        saw_done = True
+                        break
+            finally:
+                if raw_frame:
+                    record_frame(bytes(raw_frame), complete=False)
+                    raw_frame.clear()
+    except CompletionEvidenceError:
+        raise
+    except Exception as error:
+        raise evidence_error(error) from error
+
+    payload, total_elapsed_s = snapshot()
     if not saw_done:
-        raise ValueError("stream ended before [DONE]")
+        error = ValueError("stream ended before [DONE]")
+        raise evidence_error(error) from error
     if ttft_s is None:
-        raise ValueError("stream contained no non-empty assistant delta")
-    generation_elapsed_s = total_elapsed_s - ttft_s
-    if generation_elapsed_s <= 0:
-        raise ValueError("generation elapsed time must be positive")
-
-    normalized = {
-        "id": response_id,
-        "object": "chat.completion",
-        "model": response_model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "".join(content_parts),
-                    "reasoning_content": "".join(reasoning_parts),
-                },
-                "finish_reason": finish_reason,
-            }
-        ],
-        "usage": usage,
-        "_benchmark_events": parsed_events,
-        "_benchmark_timings": {
-            "total_elapsed_s": total_elapsed_s,
-            "ttft_s": ttft_s,
-            "generation_elapsed_s": generation_elapsed_s,
-        },
-    }
-    return normalized, total_elapsed_s
+        error = ValueError("stream contained no non-empty assistant delta")
+        raise evidence_error(error) from error
+    if payload["_benchmark_timings"]["generation_elapsed_s"] <= 0:
+        error = ValueError("generation elapsed time must be positive")
+        raise evidence_error(error) from error
+    return payload, total_elapsed_s
 
 
-def _captured_response(payload: dict) -> tuple[dict, list[dict], dict]:
+def _captured_response(payload: dict) -> tuple[dict, list[dict], dict, bool]:
     response = {
         key: value for key, value in payload.items() if not key.startswith("_benchmark_")
     }
@@ -279,6 +350,7 @@ def _captured_response(payload: dict) -> tuple[dict, list[dict], dict]:
         response,
         payload.get("_benchmark_events", []),
         payload.get("_benchmark_timings", {}),
+        payload.get("_benchmark_terminal_received", False),
     )
 
 
@@ -323,7 +395,7 @@ def run_benchmark(
     warmup, warmup_elapsed_s = request_completion(
         base_url, model, BENCHMARK_PROMPT, 128, timeout_s
     )
-    _, _, warmup_timings = _captured_response(warmup)
+    _, _, warmup_timings, _ = _captured_response(warmup)
     qualify_response(
         warmup,
         warmup_elapsed_s,
@@ -333,23 +405,56 @@ def run_benchmark(
 
     runs = []
     for number in range(1, repeats + 1):
-        payload, elapsed_s = request_completion(
-            base_url, model, BENCHMARK_PROMPT, max_tokens, timeout_s
-        )
-        response, events, timings = _captured_response(payload)
-        metrics = qualify_response(
-            response,
-            elapsed_s,
-            ttft_s=timings.get("ttft_s"),
-            generation_elapsed_s=timings.get("generation_elapsed_s"),
-        )
+        try:
+            payload, elapsed_s = request_completion(
+                base_url, model, BENCHMARK_PROMPT, max_tokens, timeout_s
+            )
+        except CompletionEvidenceError as error:
+            write_json(
+                output_dir / f"run-{number:02d}.json",
+                {
+                    "run": number,
+                    "status": "error",
+                    "error": str(error),
+                    "metrics": None,
+                    **error.evidence,
+                },
+            )
+            raise
+
+        response, events, timings, terminal_received = _captured_response(payload)
+        try:
+            metrics = qualify_response(
+                response,
+                elapsed_s,
+                ttft_s=timings.get("ttft_s"),
+                generation_elapsed_s=timings.get("generation_elapsed_s"),
+            )
+        except ValueError as error:
+            write_json(
+                output_dir / f"run-{number:02d}.json",
+                {
+                    "run": number,
+                    "status": "error",
+                    "error": str(error),
+                    "response": response,
+                    "events": events,
+                    "timings": timings,
+                    "terminal_received": terminal_received,
+                    "metrics": None,
+                },
+            )
+            raise
         write_json(
             output_dir / f"run-{number:02d}.json",
             {
                 "run": number,
+                "status": "ok",
+                "error": None,
                 "response": response,
                 "events": events,
                 "timings": timings,
+                "terminal_received": terminal_received,
                 "metrics": metrics,
             },
         )

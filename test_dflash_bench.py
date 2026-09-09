@@ -81,6 +81,7 @@ class HttpBenchmarkTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
         self.config_seen = []
+        self.failure_mode = None
         self.output_dir = None
         owner = self
 
@@ -170,9 +171,26 @@ class HttpBenchmarkTests(unittest.TestCase):
                         },
                     },
                 ]
+                terminal = True
+                if request_number == 2 and owner.failure_mode == "interrupted":
+                    events = events[:-1]
+                    terminal = False
+                elif request_number == 2 and owner.failure_mode == "malformed":
+                    events = events[:2]
+                    terminal = False
+                elif request_number == 2 and owner.failure_mode == "missing_usage":
+                    events = events[:-1]
+                elif request_number == 2 and owner.failure_mode == "quality":
+                    events[2]["choices"][0]["delta"]["content"] = ""
+                    events[3]["choices"][0]["delta"]["content"] = ""
+
                 frames = "".join(
                     f"data: {json.dumps(event)}\n\n" for event in events
-                ) + "data: [DONE]\n\n"
+                )
+                if request_number == 2 and owner.failure_mode == "malformed":
+                    frames += 'data: {"broken"\n\n'
+                if terminal:
+                    frames += "data: [DONE]\n\n"
                 encoded = frames.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -242,7 +260,10 @@ class HttpBenchmarkTests(unittest.TestCase):
             ]
             runs = [json.loads(path.read_text(encoding="utf-8")) for path in run_paths]
             for run in runs:
-                self.assertGreaterEqual(len(run["events"]), 5)
+                self.assertGreaterEqual(len(run["events"]), 6)
+                self.assertTrue(run["terminal_received"])
+                self.assertTrue(run["events"][-1]["terminal"])
+                self.assertEqual(run["events"][-1]["raw"], "data: [DONE]\n\n")
                 self.assertEqual(
                     run["response"]["choices"][0]["message"]["role"], "assistant"
                 )
@@ -278,6 +299,57 @@ class HttpBenchmarkTests(unittest.TestCase):
                 saved_summary["median_end_to_end_tok_s"], expected_rates[1]
             )
             self.assertEqual(summary, saved_summary)
+
+    def _assert_failed_run_is_persisted(self, mode, message, terminal):
+        self.failure_mode = mode
+        with tempfile.TemporaryDirectory() as temp:
+            self.output_dir = Path(temp)
+            base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+            with self.assertRaisesRegex(ValueError, message):
+                dflash_bench.run_benchmark(
+                    base_url, "test-model", 1, 64, self.output_dir
+                )
+
+            artifact = json.loads(
+                (self.output_dir / "run-01.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(artifact["status"], "error")
+            self.assertRegex(artifact["error"], message)
+            self.assertIs(artifact["terminal_received"], terminal)
+            self.assertGreater(len(artifact["events"]), 0)
+            self.assertIn("raw", artifact["events"][0])
+            self.assertGreater(artifact["timings"]["total_elapsed_s"], 0)
+            self.assertFalse((self.output_dir / "summary.json").exists())
+            return artifact
+
+    def test_interrupted_stream_persists_partial_frames_and_missing_terminal(self):
+        self._assert_failed_run_is_persisted(
+            "interrupted", r"before \[DONE\]", False
+        )
+
+    def test_malformed_event_persists_exact_raw_frame_and_parse_error(self):
+        artifact = self._assert_failed_run_is_persisted(
+            "malformed", "Expecting.*delimiter", False
+        )
+        malformed = artifact["events"][-1]
+        self.assertEqual(malformed["raw"], 'data: {"broken"\n\n')
+        self.assertIn("parse_error", malformed)
+        self.assertNotIn("data", malformed)
+
+    def test_missing_usage_persists_complete_stream_before_quality_error(self):
+        artifact = self._assert_failed_run_is_persisted(
+            "missing_usage", "completion_tokens", True
+        )
+        self.assertTrue(artifact["events"][-1]["terminal"])
+
+    def test_quality_failure_persists_normalized_response_and_complete_stream(self):
+        artifact = self._assert_failed_run_is_persisted(
+            "quality", "non-empty generated content", True
+        )
+        self.assertEqual(
+            artifact["response"]["choices"][0]["message"]["content"], ""
+        )
 
 
 if __name__ == "__main__":
