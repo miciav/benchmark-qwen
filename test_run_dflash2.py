@@ -590,14 +590,34 @@ class LauncherContractTests(unittest.TestCase):
 class DocumentationTests(unittest.TestCase):
     def test_readme_documents_dflash2_operator_contract(self):
         readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+        dflash = readme.split("## DFlash2: esecuzione operativa", 1)[1].split(
+            "\n## ", 1
+        )[0]
         for command in ("start", "test", "status", "logs", "stop"):
-            self.assertIn(f"./run-dflash2.sh {command}", readme)
-        self.assertIn("RadixArk/Qwen3.8-27B-NVFP4", readme)
-        self.assertIn("maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal", readme)
-        self.assertIn("speculative_algorithm='DFLASH'", readme)
-        self.assertIn("Initialized DFLASH draft runner", readme)
-        self.assertIn("60 tok/s", readme)
-        self.assertRegex(readme, r"(?i)quality.*throughput|throughput.*quality")
+            self.assertIn(f"./run-dflash2.sh {command}", dflash)
+        for value in (
+            "RadixArk/Qwen3.8-27B-NVFP4",
+            "319f741cce68d7914884900c138a1fbb70a42f30",
+            "maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal",
+            "bd7a934213c47a9e7ef69eef36bb3325f47fd1f1",
+            "40–65 GB",
+            "results-dflash2/<timestamp>/",
+            "MEM_FRACTION=0.80",
+            "MEM_FRACTION=0.90",
+            "18.67 tok/s",
+            "16.72 tok/s",
+            "speculative_algorithm='DFLASH'",
+            "Initialized DFLASH draft runner",
+            "60 tok/s",
+        ):
+            self.assertIn(value, dflash)
+        self.assertRegex(dflash, r"(?i)server remains resident after `?test`?")
+        self.assertRegex(
+            dflash,
+            r"(?i)0\.90.*(?:only|solo).*0\.80|0\.80.*(?:stable|stabile).*0\.90",
+        )
+        self.assertRegex(dflash, r"(?i)quality.*throughput|throughput.*quality")
+        self.assertRegex(dflash, r"(?i)not results? DFlash2|non risultati DFlash2")
 
 
 if __name__ == "__main__":

@@ -133,7 +133,7 @@ cd ~/benchmark-qwen
 
 I comandi disponibili sono `start`, `test`, `status`, `logs` e `stop`. `start` avvia
 il container nominato e attende health, modello servito e inizializzazione DFlash2;
-`test` esegue il client benchmark e lascia il server residente; `status` ripete i
+`test` esegue il client benchmark e lascia il server residente (server remains resident after `test`); `status` ripete i
 controlli; per mostrare la diagnostica usare `./run-dflash2.sh logs`; `stop` rimuove solo il container posseduto
 dallo script. La porta predefinita è `8888` e si può cambiare con `PORT=...`; la cache,
 il timeout, il numero di ripetizioni e il percorso risultati sono configurabili tramite
