@@ -1,16 +1,137 @@
+import copy
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
 SCRIPT = str(Path(__file__).with_name("run-dflash2.sh"))
+IMAGE = "lmsysorg/sglang@sha256:00205b89f74691f76a0ffbd6846376d9323971930a5d59bf63a65dadc7d67927"
+CONTAINER_ID = "sha256:fedcba9876543210"
+ENVIRONMENT_CONTROLS = {
+    "PORT",
+    "MEM_FRACTION",
+    "STARTUP_TIMEOUT",
+    "POLL_INTERVAL",
+    "REPEATS",
+    "MAX_TOKENS",
+    "REQUEST_TIMEOUT",
+    "HF_CACHE",
+    "LOG_FILE",
+    "RESULTS_DIR",
+    "DOCKER_CALLS",
+    "CURL_CALLS",
+    "PYTHON_CALLS",
+    "CONTAINER_STATE",
+    "REAL_PYTHON",
+    "FAKE_CONTAINER_EXISTS",
+    "FAKE_CONTAINER_ID",
+    "FAKE_CONTAINER_LABEL",
+    "FAKE_RUNNING",
+    "FAKE_IMAGE_EXISTS",
+    "FAKE_PORT_STATUS",
+    "FAKE_HEALTH_STATUS",
+    "FAKE_CURL_SLEEP",
+    "FAKE_DOCKER_LOGS",
+    "FAKE_DOCKER_LOG_STATUS",
+    "FAKE_MODELS_JSON",
+    "FAKE_INSPECT_JSON",
+}
 
 
 class LauncherContractTests(unittest.TestCase):
+    @staticmethod
+    def _clean_environment(**overrides):
+        env = os.environ.copy()
+        for name in ENVIRONMENT_CONTROLS:
+            env.pop(name, None)
+        env.update(overrides)
+        return env
+
+    @staticmethod
+    def _server_command(memory_fraction="0.80"):
+        return [
+            "python3",
+            "-m",
+            "sglang.launch_server",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "30000",
+            "--model-path",
+            "RadixArk/Qwen3.8-27B-NVFP4",
+            "--revision",
+            "319f741cce68d7914884900c138a1fbb70a42f30",
+            "--served-model-name",
+            "qwen3.8-27b-dflash2",
+            "--trust-remote-code",
+            "--context-length",
+            "262144",
+            "--mem-fraction-static",
+            memory_fraction,
+            "--attention-backend",
+            "flashinfer",
+            "--chunked-prefill-size",
+            "8192",
+            "--kv-cache-dtype",
+            "bf16",
+            "--reasoning-parser",
+            "qwen3",
+            "--tool-call-parser",
+            "qwen3_coder",
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            "maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal",
+            "--speculative-draft-model-revision",
+            "bd7a934213c47a9e7ef69eef36bb3325f47fd1f1",
+            "--speculative-draft-model-quantization",
+            "modelopt_fp4",
+            "--speculative-num-draft-tokens",
+            "8",
+            "--max-running-requests",
+            "4",
+            "--disable-prefill-cuda-graph",
+        ]
+
+    @classmethod
+    def _inspect_payload(cls, temp_path):
+        return [
+            {
+                "Id": CONTAINER_ID,
+                "Config": {
+                    "Image": IMAGE,
+                    "Cmd": cls._server_command(),
+                    "Labels": {"com.michele.benchmark": "qwen38-dflash2"},
+                },
+                "HostConfig": {
+                    "Binds": [
+                        f"{temp_path / 'huggingface'}:/root/.cache/huggingface"
+                    ],
+                    "IpcMode": "host",
+                    "PortBindings": {
+                        "30000/tcp": [
+                            {"HostIp": "127.0.0.1", "HostPort": "8888"}
+                        ]
+                    },
+                    "DeviceRequests": [
+                        {
+                            "Driver": "",
+                            "Count": -1,
+                            "DeviceIDs": None,
+                            "Capabilities": [["gpu"]],
+                            "Options": {},
+                        }
+                    ],
+                },
+                "State": {"Running": True},
+            }
+        ]
+
     def _fake_runtime(self, temp_path, **overrides):
         docker_calls = temp_path / "docker-calls"
         curl_calls = temp_path / "curl-calls"
@@ -33,13 +154,16 @@ class LauncherContractTests(unittest.TestCase):
             "  *)\n"
             '    case "$1" in\n'
             "      inspect)\n"
+            '        [ "${FAKE_CONTAINER_EXISTS:-0}" = 1 ] || [ -f "$CONTAINER_STATE" ] || exit 1\n'
             '        case "$*" in\n'
+            '          *.Id*) printf "%s\\t%s\\n" "$FAKE_CONTAINER_ID" "$FAKE_CONTAINER_LABEL" ;;\n'
             '          *Config.Labels*) echo "${FAKE_CONTAINER_LABEL:-qwen38-dflash2}" ;;\n'
             '          *State.Running*) echo "${FAKE_RUNNING:-true}" ;;\n'
+            '          *) printf "%s\\n" "$FAKE_INSPECT_JSON" ;;\n'
             "        esac\n"
             "        ;;\n"
             "      pull) exit 0 ;;\n"
-            '      logs) printf "%s\\n" "$FAKE_DOCKER_LOGS" ;;\n'
+            '      logs) printf "%s\\n" "$FAKE_DOCKER_LOGS"; exit "$FAKE_DOCKER_LOG_STATUS" ;;\n'
             "    esac\n"
             "    ;;\n"
             "esac\n",
@@ -53,6 +177,7 @@ class LauncherContractTests(unittest.TestCase):
             'printf "CALL" >> "$CURL_CALLS"\n'
             'for arg in "$@"; do printf "\\t%s" "$arg" >> "$CURL_CALLS"; done\n'
             'printf "\\n" >> "$CURL_CALLS"\n'
+            'if [ -n "${FAKE_CURL_SLEEP:-}" ]; then sleep "$FAKE_CURL_SLEEP"; fi\n'
             'for url in "$@"; do :; done\n'
             'case "$url" in\n'
             '  */health) exit "${FAKE_HEALTH_STATUS:-0}" ;;\n'
@@ -74,26 +199,30 @@ class LauncherContractTests(unittest.TestCase):
         )
         python.chmod(0o755)
 
-        env = {
-            **os.environ,
-            "PATH": f"{temp_path}{os.pathsep}{os.environ['PATH']}",
-            "DOCKER_CALLS": str(docker_calls),
-            "CURL_CALLS": str(curl_calls),
-            "PYTHON_CALLS": str(python_calls),
-            "CONTAINER_STATE": str(container_state),
-            "HF_CACHE": str(temp_path / "huggingface"),
-            "LOG_FILE": str(temp_path / "sglang.log"),
-            "RESULTS_DIR": str(temp_path / "results"),
-            "STARTUP_TIMEOUT": "2",
-            "FAKE_DOCKER_LOGS": (
+        env = self._clean_environment(
+            PATH=f"{temp_path}{os.pathsep}{os.environ['PATH']}",
+            DOCKER_CALLS=str(docker_calls),
+            CURL_CALLS=str(curl_calls),
+            PYTHON_CALLS=str(python_calls),
+            CONTAINER_STATE=str(container_state),
+            HF_CACHE=str(temp_path / "huggingface"),
+            LOG_FILE=str(temp_path / "sglang.log"),
+            RESULTS_DIR=str(temp_path / "results"),
+            STARTUP_TIMEOUT="2",
+            POLL_INTERVAL="1",
+            FAKE_CONTAINER_ID=CONTAINER_ID,
+            FAKE_CONTAINER_LABEL="qwen38-dflash2",
+            FAKE_DOCKER_LOGS=(
                 "speculative_algorithm='DFLASH'\n"
                 "Initialized DFLASH draft runner"
             ),
-            "FAKE_MODELS_JSON": json.dumps(
+            FAKE_DOCKER_LOG_STATUS="0",
+            FAKE_MODELS_JSON=json.dumps(
                 {"data": [{"id": "qwen3.8-27b-dflash2"}]}
             ),
-            "REAL_PYTHON": sys.executable,
-        }
+            FAKE_INSPECT_JSON=json.dumps(self._inspect_payload(temp_path)),
+            REAL_PYTHON=sys.executable,
+        )
         env.update(overrides)
         return env, docker_calls, curl_calls, python_calls
 
@@ -104,12 +233,17 @@ class LauncherContractTests(unittest.TestCase):
         return [line.split("\t")[1:] for line in path.read_text().splitlines()]
 
     def test_unknown_command_fails_without_docker(self):
-        result = subprocess.run([SCRIPT, "unknown"], text=True, capture_output=True)
+        result = subprocess.run(
+            [SCRIPT, "unknown"],
+            env=self._clean_environment(),
+            text=True,
+            capture_output=True,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("start|test|status|logs|stop", result.stderr)
 
     def test_invalid_memory_fraction_fails_before_docker(self):
-        env = {**os.environ, "MEM_FRACTION": "1.5"}
+        env = self._clean_environment(MEM_FRACTION="1.5")
         result = subprocess.run(
             [SCRIPT, "start"], env=env, text=True, capture_output=True
         )
@@ -117,9 +251,13 @@ class LauncherContractTests(unittest.TestCase):
         self.assertIn("MEM_FRACTION", result.stderr)
 
     def test_invalid_positive_integer_fails_before_docker(self):
-        for variable, value in (("PORT", "0"), ("REPEATS", "nope")):
+        for variable, value in (
+            ("PORT", "0"),
+            ("PORT", "08"),
+            ("REPEATS", "nope"),
+        ):
             with self.subTest(variable=variable):
-                env = {**os.environ, variable: value}
+                env = self._clean_environment(**{variable: value})
                 result = subprocess.run(
                     [SCRIPT, "start"], env=env, text=True, capture_output=True
                 )
@@ -140,11 +278,10 @@ class LauncherContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             docker.chmod(0o755)
-            env = {
-                **os.environ,
-                "DOCKER_CALLS": str(calls),
-                "PATH": f"{temp}{os.pathsep}{os.environ['PATH']}",
-            }
+            env = self._clean_environment(
+                DOCKER_CALLS=str(calls),
+                PATH=f"{temp}{os.pathsep}{os.environ['PATH']}",
+            )
 
             result = subprocess.run(
                 [SCRIPT, "stop"], env=env, text=True, capture_output=True
@@ -182,55 +319,12 @@ class LauncherContractTests(unittest.TestCase):
                     "127.0.0.1:8888:30000",
                     "-v",
                     f"{temp_path / 'huggingface'}:/root/.cache/huggingface",
-                    "lmsysorg/sglang@sha256:00205b89f74691f76a0ffbd6846376d9323971930a5d59bf63a65dadc7d67927",
-                    "python3",
-                    "-m",
-                    "sglang.launch_server",
-                    "--host",
-                    "0.0.0.0",
-                    "--port",
-                    "30000",
-                    "--model-path",
-                    "RadixArk/Qwen3.8-27B-NVFP4",
-                    "--revision",
-                    "319f741cce68d7914884900c138a1fbb70a42f30",
-                    "--served-model-name",
-                    "qwen3.8-27b-dflash2",
-                    "--trust-remote-code",
-                    "--context-length",
-                    "262144",
-                    "--mem-fraction-static",
-                    "0.80",
-                    "--attention-backend",
-                    "flashinfer",
-                    "--chunked-prefill-size",
-                    "8192",
-                    "--kv-cache-dtype",
-                    "bf16",
-                    "--reasoning-parser",
-                    "qwen3",
-                    "--tool-call-parser",
-                    "qwen3_coder",
-                    "--speculative-algorithm",
-                    "DFLASH",
-                    "--speculative-draft-model-path",
-                    "maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal",
-                    "--speculative-draft-model-revision",
-                    "bd7a934213c47a9e7ef69eef36bb3325f47fd1f1",
-                    "--speculative-draft-model-quantization",
-                    "modelopt_fp4",
-                    "--speculative-num-draft-tokens",
-                    "8",
-                    "--max-running-requests",
-                    "4",
-                    "--disable-prefill-cuda-graph",
-                ],
+                    IMAGE,
+                ]
+                + self._server_command(),
             )
             self.assertIn(
-                [
-                    "pull",
-                    "lmsysorg/sglang@sha256:00205b89f74691f76a0ffbd6846376d9323971930a5d59bf63a65dadc7d67927",
-                ],
+                ["pull", IMAGE],
                 calls,
             )
             urls = [arg for call in self._calls(curl_calls) for arg in call]
@@ -270,6 +364,137 @@ class LauncherContractTests(unittest.TestCase):
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("DFLASH", result.stderr)
+
+    def test_start_refuses_labeled_container_with_mismatched_configuration(self):
+        mutations = (
+            "image",
+            "target_model",
+            "revision",
+            "draft_revision",
+            "memory",
+            "draft_quantization",
+            "draft_tokens",
+            "cache_mount",
+            "host_binding",
+            "host_port",
+            "ipc",
+            "gpus",
+        )
+        for mutation in mutations:
+            with (
+                self.subTest(mutation=mutation),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                temp_path = Path(temp)
+                payload = copy.deepcopy(self._inspect_payload(temp_path))
+                config = payload[0]
+                if mutation == "image":
+                    config["Config"]["Image"] = "lmsysorg/sglang:stale"
+                elif mutation in {
+                    "target_model",
+                    "revision",
+                    "draft_revision",
+                    "memory",
+                    "draft_quantization",
+                    "draft_tokens",
+                }:
+                    flag = {
+                        "target_model": "--model-path",
+                        "revision": "--revision",
+                        "draft_revision": "--speculative-draft-model-revision",
+                        "memory": "--mem-fraction-static",
+                        "draft_quantization": "--speculative-draft-model-quantization",
+                        "draft_tokens": "--speculative-num-draft-tokens",
+                    }[mutation]
+                    args = config["Config"]["Cmd"]
+                    args[args.index(flag) + 1] = "wrong"
+                elif mutation == "cache_mount":
+                    config["HostConfig"]["Binds"] = [
+                        "/tmp/wrong:/root/.cache/huggingface"
+                    ]
+                elif mutation == "host_binding":
+                    config["HostConfig"]["PortBindings"]["30000/tcp"][0][
+                        "HostIp"
+                    ] = "0.0.0.0"
+                elif mutation == "host_port":
+                    config["HostConfig"]["PortBindings"]["30000/tcp"][0][
+                        "HostPort"
+                    ] = "9999"
+                elif mutation == "ipc":
+                    config["HostConfig"]["IpcMode"] = "private"
+                else:
+                    config["HostConfig"]["DeviceRequests"] = []
+                env, _, curl_calls, _ = self._fake_runtime(
+                    temp_path,
+                    FAKE_CONTAINER_EXISTS="1",
+                    FAKE_INSPECT_JSON=json.dumps(payload),
+                )
+
+                result = subprocess.run(
+                    [SCRIPT, "start"], env=env, text=True, capture_output=True
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("configuration", result.stderr)
+                self.assertEqual(self._calls(curl_calls), [])
+
+    def test_status_bounds_a_blocking_health_request(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, _, curl_calls, _ = self._fake_runtime(
+                Path(temp),
+                FAKE_CONTAINER_EXISTS="1",
+                FAKE_CURL_SLEEP="10",
+                STARTUP_TIMEOUT="1",
+            )
+
+            started = time.monotonic()
+            result = subprocess.run(
+                [SCRIPT, "status"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=4,
+            )
+            elapsed = time.monotonic() - started
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertLess(elapsed, 3)
+            curl_args = self._calls(curl_calls)[0]
+            self.assertEqual(
+                curl_args,
+                [
+                    "-fsS",
+                    "--connect-timeout",
+                    "1",
+                    "--max-time",
+                    "1",
+                    "http://127.0.0.1:8888/health",
+                ],
+            )
+
+    def test_readiness_rejects_failed_log_capture_without_accepting_stale_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            stale_log = temp_path / "sglang.log"
+            stale_contents = (
+                "speculative_algorithm='DFLASH'\n"
+                "Initialized DFLASH draft runner\n"
+            )
+            stale_log.write_text(stale_contents, encoding="utf-8")
+            env, _, _, _ = self._fake_runtime(
+                temp_path,
+                FAKE_CONTAINER_EXISTS="1",
+                FAKE_DOCKER_LOG_STATUS="1",
+            )
+
+            result = subprocess.run(
+                [SCRIPT, "status"], env=env, text=True, capture_output=True
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("container log", result.stderr)
+            self.assertEqual(stale_log.read_text(encoding="utf-8"), stale_contents)
+            self.assertEqual(list(temp_path.glob("sglang.log.tmp.*")), [])
 
     def test_test_invokes_benchmark_client_with_defaults(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -316,14 +541,16 @@ class LauncherContractTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = self._calls(docker_calls)
-            label_check = next(
+            identity_check = next(
                 index
                 for index, call in enumerate(calls)
                 if call[:2] == ["inspect", "--format"]
+                and ".Id" in call[2]
                 and "Config.Labels" in call[2]
             )
-            removal = calls.index(["rm", "-f", "qwen38-dflash2-benchmark"])
-            self.assertLess(label_check, removal)
+            removal = calls.index(["rm", "-f", CONTAINER_ID])
+            self.assertLess(identity_check, removal)
+            self.assertNotIn(["rm", "-f", "qwen38-dflash2-benchmark"], calls)
 
     def test_script_has_valid_bash_syntax(self):
         result = subprocess.run(
