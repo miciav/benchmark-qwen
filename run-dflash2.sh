@@ -146,7 +146,7 @@ verify_dflash_logs() {
     rm -f -- "$temporary_log"
     fail "container log capture failed"
   fi
-  if ! grep -Fq "speculative_algorithm='DFLASH'" "$temporary_log"; then
+  if ! grep -Fq -e "speculative_algorithm='DFLASH'" -e "'speculative_algorithm': 'DFLASH'" "$temporary_log"; then
     rm -f -- "$temporary_log"
     fail "missing DFLASH configuration marker in container log"
   fi

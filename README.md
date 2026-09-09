@@ -147,7 +147,8 @@ Il primo avvio può richiedere diversi minuti per il pull dei dati, il caricamen
 pesi e la compilazione dei kernel. I risultati finiscono in
 `results-dflash2/<timestamp>/`; il log di avvio viene conservato in
 `.sglang-dflash2.log`. Verificare nei log i marker esatti
-`speculative_algorithm='DFLASH'` e `Initialized DFLASH draft runner` prima di interpretare
+`'speculative_algorithm': 'DFLASH'` (formato dizionario dell'immagine fissata;
+è accettato anche `speculative_algorithm='DFLASH'`) e `Initialized DFLASH draft runner` prima di interpretare
 le metriche. Il target di qualifica è almeno **60 tok/s** in decode; leggere insieme
 decode tok/s, TTFT, latenza e correttezza/qualità dell'output: la qualità del codice e
 del risultato conta in aggiunta al throughput (code quality matters in addition to

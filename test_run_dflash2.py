@@ -368,6 +368,22 @@ class LauncherContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("DFLASH", result.stderr)
 
+    def test_status_validates_dictionary_dflash_configuration_marker(self):
+        for algorithm, expected_code in (("DFLASH", 0), ("NONE", 1)):
+            with self.subTest(algorithm=algorithm), tempfile.TemporaryDirectory() as temp:
+                env, _, _, _ = self._fake_runtime(
+                    Path(temp),
+                    FAKE_CONTAINER_EXISTS="1",
+                    FAKE_DOCKER_LOGS=(
+                        f"server_args={{'speculative_algorithm': '{algorithm}'}}\n"
+                        "Initialized DFLASH draft runner"
+                    ),
+                )
+                result = subprocess.run(
+                    [SCRIPT, "status"], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, expected_code, result.stderr)
+
     def test_start_refuses_labeled_container_with_mismatched_configuration(self):
         mutations = (
             "image",
