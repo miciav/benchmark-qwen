@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buco Nero Interattivo — Raymarching &amp; Lensing Gravitazionale</title>
+<style>
+  :root { --fg:#cfd8e3; --panel:rgba(10,14,22,.72); --accent:#7fb4ff; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; overflow:hidden; background:#000; font-family:ui-sans-serif,system-segment,"Segoe UI",Roboto,sans-serif; color:var(--fg); }
+  canvas { display:block; }
+  #ui {
+    position:fixed; top:16px; left:16px; width:300px; padding:16px 18px;
+    background:var(--panel); backdrop-filter:blur(10px); border:1px solid rgba(127,180,255,.18);
+    border-radius:14px; user-select:none; transition:opacity .25s;
+  }
+  #ui.hidden { opacity:0; pointer-events:none; }
+  h1 { font-size:15px; letter-spacing:.4px; color:#fff; margin-bottom:2px; }
+  .sub { font-size:11px; color:#8fa3bd; margin-bottom:12px; }
+  .row { margin-bottom:10px; }
+  .row label { display:flex; justify-content:space-between; font-size:11.5px; color:#aebfd6; margin-bottom:3px; }
+  .row label span { color:var(--accent); font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; accent-color:var(--accent); height:18px; cursor:pointer; }
+  .checks { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:4px; }
+  .checks label { font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer; }
+  .checks input { accent-color:var(--accent); }
+  button {
+    margin-top:10px; width:100%; padding:7px; font-size:12px; border-radius:8px; cursor:pointer;
+    border:1px solid rgba(127,180,255,.35); background:rgba(127,180,255,.10); color:var(--fg);
+  }
+  button:hover { background:rgba(127,180,255,.22); }
+  #hud {
+    position:fixed; right:16px; top:16px; font-size:11.5px; text-align:right;
+    background:var(--panel); backdrop-filter:blur(10px); padding:8px 12px; border-radius:10px;
+    border:1px solid rgba(127,180,255,.15); font-variant-numeric:tabular-nums; line-height:1.5;
+  }
+  #hint {
+    position:fixed; bottom:14px; left:50%; transform:translateX(-50%);
+    font-size:11.5px; color:#7d8ea6; background:rgba(8,11,18,.55); padding:6px 14px;
+    border-radius:99px; backdrop-filter:blur(6px);
+  }
+  #help {
+    position:fixed; bottom:14px; left:16px; font-size:11px; color:#7d8ea6; cursor:pointer;
+  }
+  kbd { background:#1a2333; border-radius:4px; padding:1px 5px; font-size:10px; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>🕳️ Buco Nero Interattivo</h1>
+  <div class="sub">Raymarching GLSL · lensing gravitazionale reale · disco di accrescimento</div>
+
+  <div class="row"><label>Massa (raggio Schwarzschild) <span id="v-mass">1.00</span></label>
+    <input type="range" id="s-mass" min="0.5" max="1.6" step="0.01" value="1.0"></div>
+  <div class="row"><label>Temperatura interna disco (K) <span id="v-temp">18000</span></label>
+    <input type="range" id="s-temp" min="4000" max="40000" step="250" value="18000"></div>
+  <div class="row"><label>Opacità del disco <span id="v-opac">0.55</span></label>
+    <input type="range" id="s-opac" min="0.05" max="1" step="0.01" value="0.55"></div>
+  <div class="row"><label>Velocità rotazione <span id="v-speed">1.0</span></label>
+    <input type="range" id="s-speed" min="0" max="4" step="0.05" value="1.0"></div>
+  <div class="row"><label>Qualità (passi di integrazione) <span id="v-qual">220</span></label>
+    <input type="range" id="s-qual" min="80" max="320" step="10" value="220"></div>
+  <div class="row"><label>Scala risoluzione <span id="v-res">1.0</span></label>
+    <input type="range" id="s-res" min="0.4" max="1.5" step="0.05" value="1.0"></div>
+  <div class="row"><label>Esposizione <span id="v-exp">1.6</span></label>
+    <input type="range" id="s-exp" min="0.3" max="4" step="0.05" value="1.6"></div>
+
+  <div class="checks">
+    <label><input type="checkbox" id="c-doppler" checked> Effetto Doppler</label>
+    <label><input type="checkbox" id="c-stars" checked> Stelle</label>
+    <label><input type="checkbox" id="c-orbit" checked> Auto-orbita</label>
+  </div>
+  <button id="b-reset">Reimposta vista (R)</button>
+</div>
+
+<div id="hud"><span id="fps">-- fps</span><br><span id="resinfo"></span></div>
+<div id="hint">Trascina per orbitare · rotella per lo zoom · tasto destro per pan</div>
+<div id="help">[H] mostra/nascondi pannello</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- Shader: raymarching con integrazione geodetica (Schwarzschild) ----------
+const frag = /* glsl */`
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos, uCamRight, uCamUp, uCamFwd;
+uniform float uTanFov;
+uniform float uRs;         // raggio di Schwarzschild (unità di scena)
+uniform float uDiskT;      // temperatura al bordo interno (K)
+uniform float uOpacity;
+uniform float uDiskSpeed;
+uniform float uDoppler;
+uniform float uStars;
+uniform float uExposure;
+uniform float uSteps;
+
+#define RIN  3.0   // ISCO = 3 rs
+#define ROUT 9.0   // bordo esterno
+
+float hash21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float a=hash21(i), b=hash21(i+vec2(1,0)), c=hash21(i+vec2(0,1)), d=hash21(i+vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<4;i++){ v+=a*vnoise(p); p=p*2.03+11.7; a*=0.5; } return v; }
+
+// colore "corpo caldo" approssimato: rosso scuro -> arancio -> bianco -> bianco-azzurro
+vec3 heatColor(float t){
+  t = clamp(t,0.0,1.0);
+  vec3 c = vec3(0.30,0.02,0.0);
+  c = mix(c, vec3(1.0,0.22,0.02), smoothstep(0.00,0.25,t));
+  c = mix(c, vec3(1.0,0.58,0.12), smoothstep(0.25,0.50,t));
+  c = mix(c, vec3(1.0,0.88,0.55), smoothstep(0.50,0.75,t));
+  c = mix(c, vec3(0.88,0.94,1.00), smoothstep(0.75,1.00,t));
+  return c;
+}
+
+// campo di stelle + nebulosa debole
+vec3 starBg(vec3 d){
+  float a = atan(d.z, d.x), b = asin(clamp(d.y,-1.0,1.0));
+  vec3 col = vec3(0.012,0.018,0.040)*(0.5+0.5*fbm(vec2(a*2.0,b*2.0)*3.0));
+  col += vec3(0.028,0.012,0.048)*fbm(vec2(a*5.0+7.3, b*5.0));
+  if(uStars > 0.5){
+    float s = 0.0;
+    for(int o=0;o<3;o++){
+      float sc = (o==0) ? 28.0 : (o==1) ? 55.0 : 105.0;
+      vec2 uv = vec2(a,b)*sc;
+      vec2 id = floor(uv), f = fract(uv);
+      float h = hash21(id + float(o)*17.0);
+      if(h > 0.78){
+        vec2 ctr = 0.5 + 0.5*vec2(hash21(id+7.1), hash21(id+3.7));
+        float dd = length(f - ctr);
+        float bright = (h-0.78)/0.22;
+        float tw = 0.75 + 0.25*sin(uTime*(1.5+h*3.0) + h*40.0);
+        s += smoothstep(0.18,0.0,dd) * tw * (0.25+1.4*bright*bright) * (o==2 ? 0.45 : 1.0);
+      }
+    }
+    col += s * vec3(0.9,0.95,1.0);
+  }
+  return col;
+}
+
+vec3 march(vec3 ro, vec3 rd){
+  vec3 pos = ro;
+  vec3 dir = rd;
+  vec3 acc = vec3(0.0);
+  float trans = 1.0;
+  bool escaped = false;
+  float rIn = uRs*RIN, rOut = uRs*ROUT;
+
+  for(int i=0;i<320;i++){
+    if(i >= int(uSteps)) break;
+    float r = length(pos);
+    if(r < uRs) break;                      // orizzonte degli eventi: foton assorbito
+    vec3 prev = pos;
+    float r2 = r*r;
+    vec3 hv = cross(pos, dir);
+    float h2 = dot(hv,hv);
+    // accelerazione ottica di Schwarzschild (forma usata per le geodetiche visive)
+    vec3 accel = -1.5*uRs*h2*pos/(r2*r2*r);
+    float dt = clamp(0.05*r, 0.03, 0.65);
+    dir  = normalize(dir + accel*dt);
+    pos  = prev + dir*dt;
+
+    // intersezione con il piano del disco (y=0) nel passo appena fatto
+    if(prev.y*pos.y < 0.0){
+      float t = prev.y/(prev.y - pos.y);
+      vec3 hit = mix(prev, pos, t);
+      float rD = length(hit.xz);
+      if(rD > rIn && rD < rOut){
+        // temperatura kepleriana: T ~ r^(-3/4), più shift Doppler relativistico
+        float T = uDiskT * pow(rIn/rD, 0.75);
+        float dopI = 1.0;
+        if(uDoppler > 0.5){
+          float beta  = sqrt(uRs/(2.0*rD));          // v orbitale (c=1)
+          vec3  vhat  = vec3(-hit.z, 0.0, hit.x)/rD; // verso orbitale
+          vec3  photon = -dir;                        // direzione del fotone (verso l'osservatore)
+          float gamma = 1.0/sqrt(1.0-beta*beta);
+          float delta = 1.0/(gamma*(1.0 - beta*dot(vhat, photon)));
+          T    *= delta;                              // blued/redshift
+          dopI  = delta*delta*delta;                  // beaming ~ delta^3
+        }
+        vec3  dcol  = heatColor(clamp(T/25000.0, 0.0, 1.0));
+        float ang   = atan(hit.z, hit.x);
+        float phase = ang - uTime*uDiskSpeed*pow(rIn/rD,1.5)*3.0; // rotazione differenziale
+        float streak = fbm(vec2(ang*2.0+2.0, (rD-rIn)*1.4));
+        float rot   = 0.85 + 0.15*sin(phase*2.0);
+        float edge  = smoothstep(rOut, rOut-0.8*uRs, rD) * (1.0-smoothstep(rIn+0.3*uRs, rIn, rD));
+        float alpha = clamp(uOpacity*edge*(0.35+0.65*streak)*rot, 0.0, 1.0);
+        float inten = dopI * (0.5 + 1.6*streak);
+        acc   += trans * dcol * inten * alpha;
+        trans *= (1.0 - alpha);
+        if(trans < 0.003) break;
+      }
+    }
+    if(r > 80.0 && dot(pos,dir) > 0.0){ escaped = true; break; }
+  }
+  if(escaped) acc += trans * starBg(normalize(dir));
+  return acc;
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy*2.0 - uRes)/uRes.y;
+  vec3 rd = normalize(uCamFwd + (uv.x*uCamRight + uv.y*uCamUp)*uTanFov);
+  vec3 col = march(uCamPos, rd);
+  col = 1.0 - exp(-col*uExposure);          // esponenziale (filmico)
+  col = pow(col, vec3(1.0/2.2));
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+const vert = /* glsl */`
+void main(){ gl_Position = vec4(position, 1.0); }
+`;
+
+// ---------- Setup Three.js ----------
+const params = {
+  rs:1.0, diskT:18000, opacity:0.55, speed:1.0,
+  steps:220, resScale:1.0, exposure:1.6,
+  doppler:true, stars:true, autoOrbit:true,
+};
+
+const uniforms = {
+  uRes:      { value: new THREE.Vector2(1,1) },
+  uTime:     { value: 0 },
+  uCamPos:   { value: new THREE.Vector3() },
+  uCamRight: { value: new THREE.Vector3() },
+  uCamUp:    { value: new THREE.Vector3() },
+  uCamFwd:   { value: new THREE.Vector3() },
+  uTanFov:   { value: Math.tan(THREE.MathUtils.degToRad(30)) },
+  uRs:       { value: params.rs },
+  uDiskT:    { value: params.diskT },
+  uOpacity:  { value: params.opacity },
+  uDiskSpeed:{ value: params.speed },
+  uDoppler:  { value: 1 },
+  uStars:    { value: 1 },
+  uExposure: { value: params.exposure },
+  uSteps:    { value: params.steps },
+};
+
+const renderer = new THREE.WebGLRenderer({ antialias:false, powerPreference:'high-performance' });
+renderer.domElement.style.cssText = 'position:fixed;inset:0;width:100%;height:100%';
+document.body.appendChild(renderer.domElement);
+
+const scene  = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 200);
+camera.position.set(0, 4.2, 12.5);
+
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2,2),
+  new THREE.ShaderMaterial({ vertexShader:vert, fragmentShader:frag, uniforms, depthTest:false }));
+quad.frustumCulled = false;
+scene.add(quad);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0,0,0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 4;
+controls.maxDistance = 60;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.4;
+
+function resize(){
+  const w = innerWidth, h = innerHeight;
+  const pr = Math.min(devicePixelRatio, 2) * params.resScale;
+  renderer.setPixelRatio(pr);
+  renderer.setSize(w, h, false);
+  uniforms.uRes.value.set(w*pr, h*pr);
+  camera.aspect = w/h;
+  camera.updateProjectionMatrix();
+  document.getElementById('resinfo').textContent =
+    `${Math.round(w*pr)}×${Math.round(h*pr)} px`;
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- UI ----------
+const $ = id => document.getElementById(id);
+function bindSlider(sid, vid, key, fmt = v=>v){
+  const s = $(sid), v = $(vid);
+  s.addEventListener('input', () => {
+    params[key] = parseFloat(s.value);
+    v.textContent = fmt(params[key]);
+    if(key==='rs')      uniforms.uRs.value = params.rs;
+    if(key==='diskT')   uniforms.uDiskT.value = params.diskT;
+    if(key==='opacity') uniforms.uOpacity.value = params.opacity;
+    if(key==='speed')   uniforms.uDiskSpeed.value = params.speed;
+    if(key==='steps')   uniforms.uSteps.value = params.steps;
+    if(key==='exposure')uniforms.uExposure.value = params.exposure;
+    if(key==='resScale'){ params.resScale = parseFloat(s.value); resize(); }
+  });
+}
+bindSlider('s-mass','v-mass','rs', v=>v.toFixed(2));
+bindSlider('s-temp','v-temp','diskT', v=>v.toFixed(0));
+bindSlider('s-opac','v-opac','opacity', v=>v.toFixed(2));
+bindSlider('s-speed','v-speed','speed', v=>v.toFixed(2));
+bindSlider('s-qual','v-qual','steps', v=>v.toFixed(0));
+bindSlider('s-res','v-res','resScale', v=>v.toFixed(2));
+bindSlider('s-exp','v-exp','exposure', v=>v.toFixed(2));
+
+$('c-doppler').addEventListener('change', e => { params.doppler = e.target.checked; uniforms.uDoppler.value = params.doppler?1:0; });
+$('c-stars').addEventListener('change',  e => { params.stars = e.target.checked;   uniforms.uStars.value   = params.stars?1:0; });
+$('c-orbit').addEventListener('change',  e => { controls.autoRotate = e.target.checked; });
+
+function resetView(){
+  camera.position.set(0, 4.2, 12.5);
+  controls.target.set(0,0,0);
+}
+$('b-reset').addEventListener('click', resetView);
+addEventListener('keydown', e => {
+  if(e.key === 'r' || e.key === 'R') resetView();
+  if(e.key === 'h' || e.key === 'H') $('ui').classList.toggle('hidden');
+});
+
+// ---------- Loop ----------
+const clock = new THREE.Clock();
+let frames = 0, lastFps = performance.now();
+const camRight = new THREE.Vector3(), camUp = new THREE.Vector3(), camFwd = new THREE.Vector3();
+
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  uniforms.uTime.value = t;
+
+  controls.update();
+  const m = camera.matrixWorld.elements;
+  camRight.set(m[0],m[1],m[2]);
+  camUp.set(m[4],m[5],m[6]);
+  camFwd.set(-m[8],-m[9],-m[10]);
+  uniforms.uCamPos.value.copy(camera.position);
+  uniforms.uCamRight.value.copy(camRight);
+  uniforms.uCamUp.value.copy(camUp);
+  uniforms.uCamFwd.value.copy(camFwd);
+
+  renderer.render(scene, camera);
+
+  frames++;
+  const now = performance.now();
+  if(now - lastFps > 500){
+    $('fps').textContent = Math.round(frames*1000/(now-lastFps)) + ' fps';
+    frames = 0; lastFps = now;
+  }
+});
+</script>
+</body>
+</html>

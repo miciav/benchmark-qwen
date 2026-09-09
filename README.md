@@ -1,0 +1,208 @@
+# Benchmark Qwen3.8 su GB10, uso singolo / Claude Code
+
+Hardware rilevato: una NVIDIA GB10, aarch64, circa 121 GiB di RAM condivisa,
+driver 580.173.02. Immagine locale: `vllm/vllm-openai:qwen38`.
+Python 3 standard library e Docker con accesso GPU sono gli unici prerequisiti host.
+
+## Avvio
+
+Per usare direttamente la configurazione migliore con Claude Code:
+
+```bash
+cd ~/benchmark-qwen
+./run-claude-qwen.sh
+```
+
+Lo script avvia `Qwen/Qwen3.8-27B-FP8` con KV cache FP8, MTP a 3 token,
+modalità interattiva, `max-num-seqs=4`, `max-num-batched-tokens=8192`, contesto massimo 131072 e memoria GPU a 0,75. Attende che
+vLLM risponda su `/health`, poi imposta `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`
+e `ANTHROPIC_AUTH_TOKEN` locali e `ANTHROPIC_MODEL` e lancia Claude Code nella directory corrente. Imposta entrambi i metodi di autenticazione perché Claude Code dà precedenza a `ANTHROPIC_AUTH_TOKEN` se è già presente nell'ambiente. vLLM
+fornisce l'Anthropic Messages API su `/v1/messages`; la chiave locale evita di
+lasciare l'endpoint senza autenticazione, anche se è pubblicato solo su localhost.
+
+Claude Code usa una directory di configurazione separata, `~/.claude-qwen-local`,
+così non legge il login OAuth usato da altre sessioni Claude/DeepSeek. Le normali
+funzioni del client restano disponibili; `--bare` rimane come opzione diagnostica.
+Lo script dichiara un contesto di 131072 token, limita l'output a 8192 e compatta
+automaticamente a 106496. Restano 24576 token fra la soglia e il limite: 8192
+per l'output e 16384 per risultati dei tool e crescita del turno.
+
+Quando Claude Code termina, il container resta attivo per default: riaprendo lo
+script il modello viene riutilizzato senza un nuovo caricamento. Per rimuoverlo
+automaticamente alla chiusura:
+
+```bash
+./run-claude-qwen.sh --cleanup
+```
+
+Con `--keep-server` ottieni esplicitamente il comportamento persistente, mantenuto
+anche come alias compatibile.
+
+Se Claude Code mostra ancora un conflitto di autenticazione, verifica che stia
+usando la directory isolata. La modalità minimale resta disponibile:
+
+```bash
+./run-claude-qwen.sh --bare
+```
+
+`--bare` evita OAuth, keychain, plugin, hook e auto-memory per quella sessione;
+usalo se vuoi solo verificare il collegamento al modello locale.
+
+In quel caso il processo lanciato dallo script termina ma il server resta nel
+container `qwen-claude-$USER`. Per cambiare contesto, memoria o porta:
+
+```bash
+QWEN_MAX_MODEL_LEN=131072 QWEN_MEMORY_UTILIZATION=0.75 ./run-claude-qwen.sh
+QWEN_PORT=8001 ./run-claude-qwen.sh
+QWEN_AUTO_COMPACT_WINDOW=100000 ./run-claude-qwen.sh
+QWEN_MAX_OUTPUT_TOKENS=4096 ./run-claude-qwen.sh
+```
+
+Per passare opzioni a Claude Code, usa `--`:
+
+```bash
+./run-claude-qwen.sh -- --continue
+```
+
+Il primo avvio può richiedere diversi minuti per caricare i pesi e compilare i
+kernel. Se vLLM termina durante l'avvio, lo script stampa i log del container.
+
+Confronto breve a memoria ridotta, con contesto e impostazioni uguali fra precisioni:
+
+```bash
+python3 bench.py --run --gpu-memory-utilization 0.75 \
+  --profiles quick-bf16,quick-fp8,quick-fp8-mtp,quick-nvfp4,quick-nvfp4-mtp \
+  --context 65536 --inputs 2048 --output-tokens 256 \
+  --cache-modes cold --requests 2 --repeats 1
+```
+
+Questi quattro profili usano interactivity, O2, batch 8192, max-num-seqs 4 e KV auto.
+Il terzo aggiunge MTP 3 al secondo. Il primo mantiene i pesi originali, il quarto usa
+Inferact NVFP4. È una prima selezione, non una classifica definitiva.
+`--gpu-memory-utilization` è salvato nel piano; la ripresa delle vecchie sessioni
+mantiene 0.90 e non cambia i risultati già raccolti.
+
+```bash
+cd ~/benchmark-qwen
+# Visualizza il piano, senza avviare container o scaricare modelli:
+python3 bench.py
+
+# Primo confronto breve, comprende la configurazione FP8 proposta:
+python3 bench.py --run --profiles baseline,single-8k,interactive,mtp-3,user-fp8-mtp \
+  --inputs 2048 --cache-modes cold --requests 2 --repeats 1
+
+# Confronto completo sui profili predefiniti:
+python3 bench.py --run
+
+# Approfondimento delle configurazioni finaliste, anche su contesti lunghi:
+python3 bench.py --run --profiles single-8k,mtp-3,user-fp8-mtp \
+  --context 131072 --inputs 16384,65536,120000 --repeats 3
+
+# Quantizzazione dei pesi, opzionale (scarica checkpoint aggiuntivi):
+python3 bench.py --run --profiles weights-fp8,weights-nvfp4,nvfp4-mtp-3
+```
+
+Lo sweep completo può richiedere ore: il piano indica il numero di prove.
+Ogni configurazione ricarica il modello e può compilare kernel/CUDA graph.
+I checkpoint mancanti vengono scaricati nella cache Hugging Face.
+Non eseguire altri carichi GPU durante il confronto. La porta 8000 deve essere libera;
+puoi cambiarla con `--port`. Lo script non ferma servizi preesistenti.
+Ctrl+C rimuove il container del benchmark e conserva i risultati già raccolti.
+
+## Configurazioni
+
+Tutte mantengono TP=1, utilizzo memoria 0.90 e i parser del comando originale.
+La porta è pubblicata solo su localhost. I container conservano `--privileged --ipc=host`
+del comando fornito. L'immagine viene fissata al suo ID per tutta la sessione.
+Lo script aggiunge `-e VLLM_SERVER_DEV_MODE=1` per abilitare `/reset_prefix_cache`,
+richiesto dal benchmark in questa versione di vLLM, e verifica `success: true`
+nella risposta. Per il normale uso del server puoi omettere questa variabile.
+
+| Profilo | Differenza dalla configurazione iniziale |
+|---|---|
+| baseline | Argomenti modello originali, incluso contesto automatico |
+| single-2k / single-8k / single-16k | Contesto 65536 configurabile, max-num-seqs=4, prefix caching, chunked prefill, budget batch 2048/8192/16384 |
+| interactive | single-8k + performance-mode interactivity, optimization-level 2 |
+| mtp-1 / mtp-2 / mtp-3 | single-8k + MTP con 1/2/3 token speculativi |
+| kv-fp8 | single-8k + cache KV FP8; pesi originali |
+| user-fp8-mtp | Il secondo comando fornito: pesi Qwen FP8, contesto 131072 fisso, KV FP8, MTP 3, interactivity, O2 |
+| weights-fp8 | single-8k con Qwen/Qwen3.8-27B-FP8 |
+| weights-nvfp4 | single-8k con Inferact/Qwen3.8-27B-NVFP4 |
+| nvfp4-mtp-3 | weights-nvfp4 + MTP 3 |
+
+Sono candidati da misurare, non configurazioni già validate in inferenza su questa GPU.
+Incompatibilità dei kernel, errori di avvio e OOM vengono salvati; lo sweep continua con
+il profilo successivo. Non viene applicato un fallback silenzioso.
+Non aumento automaticamente la memoria oltre 0.90 sulla GB10 con memoria condivisa.
+`--max-num-seqs 4` lascia margine al server; il client genera sempre una richiesta alla volta.
+
+## Metodo e risultati
+
+Per riprendere una sessione interrotta:
+
+```bash
+python3 bench.py --resume results/<sessione>       # mostra prove complete e rimanenti
+python3 bench.py --resume results/<sessione> --run # riprende
+```
+
+La ripresa rilegge parametri e ID immagine da `plan.json`: eventuali opzioni di workload
+passate in CLI vengono sostituite dai valori originali. Le prove con stato `ok`, tutte
+le richieste completate e metriche valide vengono saltate. I profili interamente completi
+non vengono riavviati. Prima di riprovare un profilo parziale si archiviano i suoi file in
+`attempts/`. Le prove interrotte o fallite vengono rifatte. La porta deve essere libera;
+un eventuale container rimasto dalla precedente sessione va fermato dopo averne recuperato
+i risultati. La ripresa non si collega al server esistente.
+
+Si usa `vllm bench serve` della stessa immagine server, tramite `/v1/completions`.
+Il client gira nello stesso container. Prompt sintetici, lunghezze fisse, temperatura 0,
+EOS ignorato: ogni richiesta deve produrre lo stesso numero di token. Le ripetizioni
+usano seed diversi ma identici fra configurazioni. I test non applicano il template chat.
+
+- `cold`: prompt nuovi; cache azzerata prima di ogni prova, warmup con un prompt separato.
+- `warm`: prefisso condiviso di lunghezza input meno 1024 token (metà input per input piccoli),
+  una richiesta di warmup prima della misura. La prima richiesta misurata può riusare anche
+  il suffisso del warmup; è una prova di riuso della cache, non una conversazione Claude Code esatta.
+- 2048, 16384 e 32768 token in ingresso, 512 in uscita per default.
+- 4 richieste per prova, 3 ripetizioni, concorrenza 1.
+
+In `results/<sessione>/` trovi:
+
+- `summary.csv`: misure e stato di ogni prova, incluse quelle fallite.
+- `ranking.json`: classifica separata per lunghezza/cache, solo prove con tutte le
+  ripetizioni complete e tutte le richieste riuscite.
+- `<profilo>/launch.sh`: comando Docker riproducibile con immagine fissata.
+  Dopo il benchmark lo puoi avviare con `bash results/<sessione>/<profilo>/launch.sh`.
+- JSON nativi vLLM, log client/server, stato container e metriche Prometheus prima/dopo
+  ogni prova, utili anche per verificare l'accettazione dei token MTP e il riuso cache.
+
+La classifica ordina per **decode tok/s**, calcolati come 1000 / TPOT medio in millisecondi
+di ciascuna prova e poi mediana delle ripetizioni. Sono una stima della velocità di decode
+per richiesta, non il throughput complessivo. Con MTP il tempo inter-token può essere
+irregolare perché arrivano più token insieme.
+**Output tok/s** include anche il tempo di prefill; **TTFT** misura l'attesa del primo token.
+Per Claude Code scegli il compromesso fra decode e TTFT sui contesti che usi davvero.
+Non confrontare direttamente numeri ottenuti su lunghezze o modalità cache diverse.
+
+```bash
+python3 bench.py --summarize results/<sessione>
+```
+
+## Limiti per Claude Code
+
+Questo misura il motore di inferenza, non l'integrazione Anthropic/Claude Code, la qualità
+del coding, il reasoning o l'affidabilità delle chiamate ai tool. I parser restano abilitati,
+ma non sono esercitati dall'endpoint completions. Prompt casuali possono cambiare molto
+l'accettazione MTP rispetto a codice e conversazioni reali: prima di scegliere definitivamente,
+confronta i finalisti sugli stessi task reali di Claude Code, con lo stesso reasoning effort.
+FP8/NVFP4 e cache FP8 richiedono anche un controllo qualitativo. Più token/s non garantisce
+che il task termini prima o correttamente. Il contesto dei profili ottimizzati è ridotto a 64K
+per default; portalo a 128K se necessario prima del confronto finale.
+
+## Fonti
+
+- https://recipes.vllm.ai/Qwen/Qwen3.8-27B — checkpoint FP8/NVFP4 e MTP.
+- https://docs.vllm.ai/en/stable/configuration/optimization/ — compromessi batch e latenza.
+- https://docs.vllm.ai/en/stable/cli/bench/serve/ — benchmark e metriche.
+- https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/ — cache quantizzata.
+
+Le opzioni CLI sono state confrontate anche con l'help dell'immagine locale.
