@@ -587,5 +587,18 @@ class LauncherContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class DocumentationTests(unittest.TestCase):
+    def test_readme_documents_dflash2_operator_contract(self):
+        readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+        for command in ("start", "test", "status", "logs", "stop"):
+            self.assertIn(f"./run-dflash2.sh {command}", readme)
+        self.assertIn("RadixArk/Qwen3.8-27B-NVFP4", readme)
+        self.assertIn("maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal", readme)
+        self.assertIn("speculative_algorithm='DFLASH'", readme)
+        self.assertIn("Initialized DFLASH draft runner", readme)
+        self.assertIn("60 tok/s", readme)
+        self.assertRegex(readme, r"(?i)quality.*throughput|throughput.*quality")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,54 @@ Non eseguire altri carichi GPU durante il confronto. La porta 8000 deve essere l
 puoi cambiarla con `--port`. Lo script non ferma servizi preesistenti.
 Ctrl+C rimuove il container del benchmark e conserva i risultati già raccolti.
 
+## DFlash2: esecuzione operativa
+
+Questa è una qualifica separata del percorso SGLang DFlash2 sulla GB10. Sul nodo host
+servono Python 3 standard library, Docker e accesso alla GPU; il primo avvio scarica
+immagini e checkpoint nella cache Hugging Face e può consumare circa 40–65 GB.
+L'immagine è fissata a
+`lmsysorg/sglang@sha256:00205b89f74691f76a0ffbd6846376d9323971930a5d59bf63a65dadc7d67927`.
+Il modello target è `RadixArk/Qwen3.8-27B-NVFP4` (revision
+`319f741cce68d7914884900c138a1fbb70a42f30`) e il draft è
+`maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal` (revision
+`bd7a934213c47a9e7ef69eef36bb3325f47fd1f1`).
+
+La prima esecuzione documentata usa memoria statica `MEM_FRACTION=0.80`:
+
+```bash
+cd ~/benchmark-qwen
+./run-dflash2.sh start
+./run-dflash2.sh test
+./run-dflash2.sh status
+./run-dflash2.sh stop
+```
+
+I comandi disponibili sono `start`, `test`, `status`, `logs` e `stop`. `start` avvia
+il container nominato e attende health, modello servito e inizializzazione DFlash2;
+`test` esegue il client benchmark e lascia il server residente; `status` ripete i
+controlli; per mostrare la diagnostica usare `./run-dflash2.sh logs`; `stop` rimuove solo il container posseduto
+dallo script. La porta predefinita è `8888` e si può cambiare con `PORT=...`; la cache,
+il timeout, il numero di ripetizioni e il percorso risultati sono configurabili tramite
+le variabili documentate in `run-dflash2.sh`. Per un esperimento controllato successivo,
+solo dopo che `0.80` è stabile, si può usare deliberatamente `MEM_FRACTION=0.90`.
+Non aumentare automaticamente la memoria e non eseguire altri carichi GPU durante la prova.
+Lo script rifiuta container con nome o label/configurazione incompatibili e non applica
+fallback silenziosi: se DFlash2 non è inizializzato, la qualifica fallisce con i log.
+
+Il primo avvio può richiedere diversi minuti per il pull dei dati, il caricamento dei
+pesi e la compilazione dei kernel. I risultati finiscono in
+`results-dflash2/<timestamp>/`; il log di avvio viene conservato in
+`.sglang-dflash2.log`. Verificare nei log i marker esatti
+`speculative_algorithm='DFLASH'` e `Initialized DFLASH draft runner` prima di interpretare
+le metriche. Il target di qualifica è almeno **60 tok/s** in decode; leggere insieme
+decode tok/s, TTFT, latenza e correttezza/qualità dell'output: la qualità del codice e
+del risultato conta in aggiunta al throughput (code quality matters in addition to
+throughput).
+
+Come semplice evidenza di confronto raccolta in precedenza con il benchmark locale vLLM,
+FP8+MTP ha misurato 18.67 tok/s e NVFP4+MTP 16.72 tok/s. Questi numeri sono confronti
+vLLM esistenti, non risultati DFlash2 e non sostituiscono la qualifica descritta qui.
+
 ## Configurazioni
 
 Tutte mantengono TP=1, utilizzo memoria 0.90 e i parser del comando originale.
