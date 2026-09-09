@@ -100,7 +100,7 @@ if (runtime.get("Labels") or {}).get("com.michele.benchmark") != "qwen38-dflash2
     reject("ownership label")
 if host.get("IpcMode") != "host":
     reject("IPC mode")
-if host.get("NetworkMode") != "default":
+if host.get("NetworkMode") not in {"default", "bridge"}:
     reject("network mode")
 
 expected_bind = f"{cache}:/root/.cache/huggingface"

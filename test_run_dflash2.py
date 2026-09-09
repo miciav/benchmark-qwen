@@ -466,6 +466,24 @@ class LauncherContractTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("DFlash2 ready", result.stdout)
 
+    def test_status_accepts_docker_default_bridge_network(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            payload = self._inspect_payload(temp_path)
+            # Docker 29.2.1 normalizes an omitted --network to "bridge".
+            payload[0]["HostConfig"]["NetworkMode"] = "bridge"
+            env, _, _, _ = self._fake_runtime(
+                temp_path,
+                FAKE_CONTAINER_EXISTS="1",
+                FAKE_INSPECT_JSON=json.dumps(payload),
+            )
+            result = subprocess.run(
+                [SCRIPT, "status"], env=env, text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("health: ready", result.stdout)
+            self.assertIn("DFlash2: initialized", result.stdout)
+
     def test_status_bounds_a_blocking_health_request(self):
         with tempfile.TemporaryDirectory() as temp:
             env, _, curl_calls, _ = self._fake_runtime(
