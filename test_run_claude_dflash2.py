@@ -259,6 +259,45 @@ class ClaudeDFlashLauncherTests(unittest.TestCase):
                 launcher_calls.read_text().splitlines(), ["8888\tstart", "8888\tstop"]
             )
 
+    def test_launcher_subcommand_is_forwarded_without_starting_claude(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            env, launcher_calls, claude_args, _ = self._runtime(temp_path)
+
+            result = subprocess.run(
+                [SCRIPT, "stop"], env=env, capture_output=True, text=True, timeout=60
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                launcher_calls.read_text(encoding="utf-8").splitlines(),
+                ["8888\tstop"],
+            )
+            self.assertFalse(claude_args.exists(), "claude non deve essere avviato")
+
+    def test_subcommand_after_double_dash_reaches_claude(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            env, launcher_calls, claude_args, _ = self._runtime(temp_path)
+
+            result = subprocess.run(
+                [SCRIPT, "--", "stop", "abc123"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                launcher_calls.read_text(encoding="utf-8").splitlines(),
+                ["8888\tstart"],
+            )
+            self.assertEqual(
+                claude_args.read_text(encoding="utf-8").splitlines(),
+                ["stop", "abc123"],
+            )
+
     def test_invalid_token_budget_fails_before_server_start(self):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)

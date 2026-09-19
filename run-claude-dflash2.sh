@@ -9,7 +9,7 @@ MAX_OUTPUT_TOKENS="${QWEN_CLAUDE_MAX_OUTPUT_TOKENS-}"
 EFFORT="${QWEN_CLAUDE_EFFORT:-medium}"
 CLAUDE_LOCAL_CONFIG="${QWEN_CLAUDE_CONFIG_DIR:-${HOME}/.claude-qwen-dflash2}"
 API_KEY="${QWEN_API_KEY:-local-qwen-key}"
-MODEL="qwen3.8-27b-dflash2"
+MODEL="${QWEN_CLAUDE_MODEL:-qwen3.8-27b-dflash2}"
 SERVER_ONLY=0
 CLEANUP_SERVER=0
 BARE=0
@@ -28,6 +28,9 @@ Opzioni:
   --cleanup       arresta il server quando Claude Code termina
   --bare          avvia Claude Code con --bare
   -h, --help      mostra questo aiuto
+
+Sottocomandi del launcher (start, status, logs, stop, ...) vengono inoltrati
+al launcher del modello senza avviare Claude Code.
 
 Override d'ambiente:
   QWEN_CLAUDE_PORT               porta locale SGLang (default: 8888)
@@ -50,13 +53,14 @@ validate_positive_integer() {
 }
 
 CLAUDE_ARGS=()
+ARGS_PASSTHRU=0
 while (($#)); do
   case "$1" in
     --server-only) SERVER_ONLY=1; shift ;;
     --cleanup) CLEANUP_SERVER=1; shift ;;
     --bare) BARE=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    --) shift; CLAUDE_ARGS+=("$@"); break ;;
+    --) shift; ARGS_PASSTHRU=1; CLAUDE_ARGS+=("$@"); break ;;
     *) CLAUDE_ARGS+=("$1"); shift ;;
   esac
 done
@@ -86,6 +90,17 @@ fi
   echo "run-claude-dflash2.sh: launcher non eseguibile: $DFLASH_LAUNCHER" >&2
   exit 1
 }
+
+# Sottocomandi del launcher (stop, status, logs, ...): inoltrali invece di
+# passarli a claude, che li interpreterebbe come propri argomenti. Dopo "--" o
+# con più argomenti (es. "claude stop <id>") vanno comunque a Claude Code.
+if ((ARGS_PASSTHRU == 0)) && ((${#CLAUDE_ARGS[@]} == 1)); then
+  case "${CLAUDE_ARGS[0]}" in
+    start|setup|download|test|status|logs|stop)
+      exec env PORT="$PORT" "$DFLASH_LAUNCHER" "${CLAUDE_ARGS[0]}"
+      ;;
+  esac
+fi
 if ((SERVER_ONLY == 0)); then
   command -v claude >/dev/null 2>&1 || {
     echo "run-claude-dflash2.sh: claude non trovato nel PATH" >&2
@@ -104,7 +119,7 @@ cleanup() {
     PORT="$PORT" "$DFLASH_LAUNCHER" stop >/dev/null || {
       echo "run-claude-dflash2.sh: arresto del server non riuscito" >&2
     }
-  else
+  elif ((SERVER_STARTED)); then
     echo "SGLang lasciato attivo: http://127.0.0.1:${PORT}" >&2
   fi
   exit "$status"
