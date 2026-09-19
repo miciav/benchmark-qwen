@@ -215,6 +215,106 @@ Come semplice evidenza di confronto raccolta in precedenza con il benchmark loca
 FP8+MTP ha misurato 18.67 tok/s e NVFP4+MTP 16.72 tok/s. Questi numeri sono confronti
 vLLM esistenti, non risultati DFlash2 e non sostituiscono la qualifica descritta qui.
 
+## Flash-Next: Qwen3.8-Flash-Next su SGLang
+
+Configurazione del thread NVIDIA "Single DGX Spark: Qwen 3.8 Flash Next at
+43tok/sec in coding" (setup di azampatti), portata alle convenzioni di questa
+directory: porta solo su loopback, container etichettato, preflight prima
+dell'avvio.
+
+Un comando solo: scarica il checkpoint se manca, esegue l'installer upstream se
+i patch mancano, avvia il server e apre Claude Code.
+
+```bash
+./run-claude-flashnext.sh          # tutto quanto sopra
+./run-flashnext.sh start           # solo server (stessi passi, senza Claude)
+./run-flashnext.sh download        # solo il checkpoint (~135 GB)
+./run-flashnext.sh setup           # solo patch + tabella HashK
+./run-flashnext.sh test            # benchmark tok/s con dflash_bench.py
+./run-flashnext.sh status|logs|stop
+```
+
+`run-claude-flashnext.sh` riusa `run-claude-dflash2.sh` (config Claude isolata,
+pulizia dell'ambiente, gestione dei segnali) cambiando solo launcher, porta
+(8889), nome modello e directory di configurazione `~/.claude-qwen-flashnext`.
+Server DFlash2 e Flash-Next possono quindi convivere su porte diverse.
+
+### Prerequisiti, una tantum
+
+Il checkpoint lo scarica `start` da solo quando manca o è incompleto (~135 GB,
+206 safetensors). Il download gira dentro l'immagine SGLang, così l'host resta
+con i soli prerequisiti dichiarati — Python 3 stdlib e Docker — ed è ripartibile:
+se lo interrompi, il rilancio riprende da dove era. Per farlo prima e a parte:
+
+```bash
+./run-flashnext.sh download
+```
+
+`FLASHNEXT_DOWNLOAD=0` disattiva il download automatico e riporta `start` a
+fallire con un messaggio. Prima di scaricare, il preflight pretende
+`CHECKPOINT_FREE_GIB` (default 145) liberi sul filesystem della cache.
+
+Il download gira con l'utente corrente e monta la cache su `/cache`, non su
+`/root/.cache/huggingface`: nell'immagine `/root` è `drwx------`, quindi un
+utente non root non riesce ad attraversarlo e fallirebbe con un
+`PermissionError` su `.../token`, qualunque sia il proprietario della cache. Il
+server invece gira da root e continua a usare `/root/.cache/huggingface`.
+
+Perché funzioni, la cache deve appartenere all'utente: i container che hanno
+scritto come root la lasciano di root. Rimetterla a posto non richiede
+riscaricare nulla, è solo il proprietario:
+
+```bash
+docker run --rm -v ~/.cache/huggingface:/hf node:22-alpine chown -R $(id -u):$(id -g) /hf
+```
+
+Il preflight controlla `HF_CACHE`, `hub/` e `xet/` e stampa questo comando se
+non sono scrivibili.
+
+Anche i patch sm_121, il cast FP8 e la tabella HashK li fa `start` da solo,
+eseguendo l'installer upstream quando mancano (`./run-flashnext.sh setup` per
+farlo a parte, `FLASHNEXT_SETUP=0` per disattivarlo). Clona `flashnext-one-spark`
+in `~/qwen38-flash-spark`, applica le patch e costruisce `ple_hashk_R4.pt` (~7
+min su GPU); genera anche `~/launch-3.8flash.sh`, che qui non serve.
+
+L'installer è di terzi e non è ricostruibile qui — sono ~500 righe che generano
+patch Python e una tabella su GPU. Invece di `curl | bash` da `main`, lo script
+lo prende a un **commit fissato** (`FLASHNEXT_INSTALLER_COMMIT`, default
+`2dee9f3b`) e lo salva in `~/qwen38-flash-spark/install-3.8flash.sh` prima di
+eseguirlo, così resta ispezionabile. Resta un limite: l'installer a sua volta
+clona `deathbyorderfill/flashnext-one-spark` da `main`, che non possiamo fissare
+senza forkarlo.
+
+Spazio disco: checkpoint 135 GB + immagine 14 GB + tabella HashK ~13 GB, cioè
+~162 GB. `MODE=2` evita la tabella. Nota: l'immagine SGLang di DFlash2 era
+scaricata per digest e quindi risultava *dangling* — un `docker image prune`
+generico la cancella; era protetta solo dal container fermo che la referenziava.
+
+### Modalità e parametri
+
+| Variabile | Default | Note |
+| --- | --- | --- |
+| `MODE` | `1` | 1 = tabella HashK R=4, contesto 200k (qualità migliore); 2 = PLE OFF, contesto 256k |
+| `CTX` | 200000 / 256000 | contesto esplicito |
+| `MEM_FRACTION` | `0.90` | ~91 GB di pesi in un budget statico di ~108 GB |
+| `THINKING` | `medium` | `off`, `low`, `medium`, `xhigh`; impostato nel chat template lato server |
+| `PORT` | `8889` | pubblicata solo su `127.0.0.1` |
+
+Differenze volute rispetto allo script upstream: la porta è mappata su loopback
+invece di `--network host`, il container porta l'etichetta
+`com.michele.benchmark=qwen38-flashnext` e il modello è servito come
+`qwen3.8-flash-next`. Restano upstream `--privileged`, `--ipc=host`,
+`--shm-size 32g`, i quattro mount dei patch e `Q4X_FP8`.
+
+La visione è disattivata (`--language-only`): solo testo. Su sm_121 il decoding
+greedy non è bit-riproducibile, quindi una singola misura di tok/s va letta con
+qualche punto di tolleranza.
+
+I marker di log (`Q4X_FP8 ACTIVE`, `speculative_algorithm='NEXTN'`) sono
+verificati come **avvisi**, non come errori: dipendono dalla versione
+dell'immagine e non sono stati confermati su questa macchina. Health e
+`/v1/models` restano invece bloccanti.
+
 ## Configurazioni
 
 Tutte mantengono TP=1, utilizzo memoria 0.90 e i parser del comando originale.
@@ -310,5 +410,7 @@ per default; portalo a 128K se necessario prima del confronto finale.
 - https://docs.vllm.ai/en/stable/configuration/optimization/ — compromessi batch e latenza.
 - https://docs.vllm.ai/en/stable/cli/bench/serve/ — benchmark e metriche.
 - https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/ — cache quantizzata.
+- https://forums.developer.nvidia.com/t/single-dgx-spark-qwen-3-8-flash-next-at-43tok-sec-in-coding/381859 — thread di riferimento Flash-Next.
+- https://github.com/azampatti/GB10-3.8-Flash-Next — installer e flag SGLang Flash-Next.
 
 Le opzioni CLI sono state confrontate anche con l'help dell'immagine locale.

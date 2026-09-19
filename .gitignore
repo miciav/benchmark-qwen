@@ -2,3 +2,6 @@
 __pycache__/
 .sglang-dflash2.log
 results-dflash2/
+results/
+results-flashnext/
+*.log
