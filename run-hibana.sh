@@ -68,7 +68,10 @@ case "$1" in
   status)
     running || { echo "Hibana è fermo."; exit 1; }
     owned_session
-    health
+    if ! health 2>/dev/null; then
+      echo "La sessione Hibana è attiva, ma l'API non è ancora pronta. Controlla ./run-hibana.sh logs." >&2
+      exit 1
+    fi
     echo
     if [[ -f "$log" ]]; then
       grep -E '3-bit copies:|context .*tokens' "$log" || true
@@ -115,7 +118,7 @@ if settings.get("HIBANA_W3_DECODE") == "1" and preflight.ensure_w3(settings, fet
     raise SystemExit("Pesi calibrati mancanti. Esegui setup-hibana.sh w3.")
 PY
 
-stop_server
+if running; then stop_server; fi
 .venv/bin/python - <<'PY'
 import socket
 
@@ -135,6 +138,7 @@ tmux new-session -d -s "$session" -c "$install" bash -c '
   "$install/.venv/bin/hibana" serve flashnext --exact --host 127.0.0.1 --port 30004 \
   --context-length 262144 --max-batch 1 --no-fetch 9>&-
 
+echo "Avvio Hibana $2 in corso. Attendo che l'API sia pronta. Log: $log"
 for ((attempt=0; attempt<100; attempt++)); do
   if health >/dev/null 2>&1; then
     expected=off

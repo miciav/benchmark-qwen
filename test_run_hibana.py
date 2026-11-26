@@ -25,6 +25,7 @@ class HibanaLauncherTests(unittest.TestCase):
         self.executable("flock", "exit 0")
         self.executable("tmux", """
 case "$1" in
+  new-session) touch "$HIBANA_TEST_ROOT/running"; echo "3-bit copies: on (test)" >> "${11}" ;;
   has-session) test -f "$HIBANA_TEST_ROOT/running" ;;
   display-message) [[ $4 == =hibana-flashnext-eval: ]] && cat "$HIBANA_TEST_ROOT/owner" ;;
   send-keys) [[ $3 == =hibana-flashnext-eval: ]] || exit 2; touch "$HIBANA_TEST_ROOT/stopped"; rm "$HIBANA_TEST_ROOT/running" ;;
@@ -51,6 +52,20 @@ esac
         result = self.run_launcher("start", "fast")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nvfp4", result.stderr)
+
+    def test_start_announces_loading_instead_of_reporting_stopped(self):
+        runtime_bin = self.install / ".venv" / "bin"
+        runtime_bin.mkdir(parents=True)
+        for name in ("python", "hibana"):
+            path = runtime_bin / name
+            path.write_text("#!/bin/bash\nexit 0\n")
+            path.chmod(0o755)
+        self.executable("curl", 'test -f "$HIBANA_TEST_ROOT/running"')
+        result = self.run_launcher("start", "w3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Avvio Hibana w3", result.stdout)
+        self.assertNotIn("già fermo", result.stdout)
+        self.assertIn("Hibana w3 pronto", result.stdout)
 
     def test_down_is_idempotent(self):
         result = self.run_launcher("down")
