@@ -5,7 +5,7 @@ driver 580.173.02. Immagine locale: `vllm/vllm-openai:qwen38`.
 I benchmark vLLM e SGLang usano Python 3 e Docker con accesso GPU.
 Il setup nativo di Hibana è documentato sotto.
 
-## Hibana e Flash-Next su un singolo GB10
+## Hibana e Flash-Next su DGX Spark
 
 Hibana espone l'API OpenAI Chat Completions e Anthropic Messages su
 `127.0.0.1:30004`. Entrambi i profili usano Qwen3.8-Flash-Next, MTP con
@@ -56,6 +56,34 @@ conserva checkpoint, ambiente e log su disco. La sessione del tunnel SSH si chiu
 l'API risponda prima di dichiarare il servizio pronto. Se ci sono richieste
 attive, il cambio e l'arresto ordinario si fermano. Usa
 `./run-hibana.sh down --force` per interromperle esplicitamente.
+
+### Tensor parallelism su due Spark
+
+Collega le porte ConnectX delle due Spark, assegna un IPv4 statico a ciascun
+lato del collegamento RoCE e usa la stessa MTU su entrambe. Nella coppia
+`gx10-1b52` / `gx10-2ef0` gli indirizzi sul primo link sono `10.254.35.1/30`
+e `10.254.35.2/30`. Il secondo link usa `10.254.36.1/30` e `10.254.36.2/30`.
+Dalla prima Spark, `ssh -o BatchMode=yes 10.254.35.2 hostname` deve funzionare
+con una chiave e la chiave host già verificata. Serve lo stesso utente sui due
+nodi e `rsync`, CUDA 13 e `libibverbs-dev` su entrambi.
+
+Prepara i pesi sulla prima Spark con `./setup-hibana.sh nvfp4` o
+`./setup-hibana.sh w3`. Poi avvia dalla prima Spark:
+
+```bash
+./run-hibana.sh start nvfp4 --peer 10.254.35.2
+# Dopo il setup dei pesi calibrati:
+./run-hibana.sh start w3 --peer 10.254.35.2
+./run-hibana.sh status
+./run-hibana.sh down
+```
+
+Hibana sincronizza checkout, ambiente e modello sulla seconda Spark al primo
+avvio. Prevedi spazio per il profilo su entrambi i dischi. Il percorso assoluto
+di `HIBANA_HOME` deve coincidere sui due nodi. Sul secondo nodo, lascialo
+assente o vuoto al primo avvio. Hibana mantiene quella directory come copia
+del checkout principale e rimuove i file aggiunti solo sul secondo nodo.
+L'API resta sulla prima Spark, quindi `run-claude-hibana.sh` va puntato lì.
 
 ### Claude Code su Hibana locale o remoto
 

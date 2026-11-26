@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Uso: ./run-hibana.sh start {nvfp4|w3} | status | logs | down [--force]
+Uso: ./run-hibana.sh start {nvfp4|w3} [--peer IP_ROCE] | status | logs | down [--force]
 HIBANA_HOME indica l'installazione (default: ~/hibana-flashnext-eval).
 EOF
 }
@@ -11,7 +11,9 @@ fail() { echo "$*" >&2; exit 1; }
 
 case "${1:-help}" in
   help|-h|--help) usage; exit 0 ;;
-  start) [[ $# == 2 && ( $2 == nvfp4 || $2 == w3 ) ]] || { usage >&2; exit 2; } ;;
+  start)
+    [[ ( ${2:-} == nvfp4 || ${2:-} == w3 ) &&
+       ( $# == 2 || ( $# == 4 && $3 == --peer ) ) ]] || { usage >&2; exit 2; } ;;
   down) [[ $# == 1 || ( $# == 2 && $2 == --force ) ]] || { usage >&2; exit 2; } ;;
   status|logs) [[ $# == 1 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
@@ -74,7 +76,7 @@ case "$1" in
     fi
     echo
     if [[ -f "$log" ]]; then
-      grep -E '3-bit copies:|context .*tokens' "$log" || true
+      grep -E '^benchmark-qwen profile=|3-bit copies:|context .*tokens' "$log" || true
     fi
     exit 0 ;;
   logs)
@@ -97,10 +99,20 @@ if [[ $2 == w3 ]]; then export HIBANA_W3_DECODE=1; fi
 export HF_HUB_OFFLINE=1 HIBANA_SSD=0 HIBANA_HOST_FLOOR_GIB=12 HIBANA_PROPOSER=mtp
 export HIBANA_ACCEPT_DEFAULT=off HIBANA_ACCEPT_SOFT=0 HIBANA_SPEC=4
 [[ -x .venv/bin/hibana ]] || fail "Hibana assente. Esegui ./setup-hibana.sh $2."
+marker="benchmark-qwen profile=$2"
+peer=${4:-}
+tp_args=()
+attempts=100
+if [[ $# == 4 ]]; then
+  [[ $peer =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail "Indica l'IPv4 RoCE della seconda Spark."
+  marker="$marker tp=2 peer=$peer"
+  tp_args=(--tp 2)
+  attempts=1200
+fi
 
 if running; then
   owned_session
-  if [[ -f "$log" ]] && grep -Fxq "benchmark-qwen profile=$2" "$log" && health >/dev/null 2>&1; then
+  if [[ -f "$log" ]] && grep -Fxq "$marker" "$log" && health >/dev/null 2>&1; then
     echo "Hibana $2 è già pronto su $url."
     exit 0
   fi
@@ -118,6 +130,29 @@ if settings.get("HIBANA_W3_DECODE") == "1" and preflight.ensure_w3(settings, fet
     raise SystemExit("Pesi calibrati mancanti. Esegui setup-hibana.sh w3.")
 PY
 
+if [[ -n "$peer" ]]; then
+  iface=$(ip -o route get "$peer" | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')
+  [[ -n "$iface" ]] && rdma link show | awk -v iface="$iface" '
+    $(NF-1)=="netdev" && $NF==iface && /state ACTIVE/ { active=1 }
+    END { exit !active }
+  ' || fail "L'indirizzo $peer non è raggiungibile tramite un'interfaccia RoCE attiva."
+  [[ $install =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Il percorso Hibana TP2 contiene caratteri non supportati."
+  # Hibana sincronizza questo checkout sul peer con rsync --delete.
+  if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$peer" "bash -s -- $install" <<'REMOTE'
+set -euo pipefail
+mkdir -p -- "$1"
+cd -- "$1"
+[[ $(pwd -P) == "$1" ]]
+if [[ ! -f .benchmark-qwen-tp2 ]]; then
+  [[ -z $(find . -mindepth 1 -maxdepth 1 -print -quit) ]]
+fi
+REMOTE
+  then
+    fail "Checkout TP2 non disponibile su $peer. Controlla SSH e la directory $install."
+  fi
+  touch .benchmark-qwen-tp2
+fi
+
 if running; then stop_server; fi
 .venv/bin/python - <<'PY'
 import socket
@@ -126,17 +161,18 @@ with socket.socket() as probe:
     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     probe.bind(("127.0.0.1", 30004))
 PY
-printf 'benchmark-qwen profile=%s\n' "$2" > "$log"
+printf '%s\n' "$marker" > "$log"
 tmux new-session -d -s "$session" -c "$install" bash -c '
   log=$1
   shift
   exec "$@" >> "$log" 2>&1
 ' bash "$log" env HF_HUB_OFFLINE=1 HIBANA_RESULTS="$HIBANA_RESULTS" \
+  PATH="$install/tools-bin:$HOME/.local/bin:$PATH" HIBANA_TP_PEER="$peer" \
   HIBANA_HF_CACHE="$HIBANA_HF_CACHE" \
   HIBANA_W3_DECODE="$HIBANA_W3_DECODE" HIBANA_SSD=0 HIBANA_HOST_FLOOR_GIB=12 \
   HIBANA_PROPOSER=mtp HIBANA_SPEC=4 HIBANA_ACCEPT_DEFAULT=off HIBANA_ACCEPT_SOFT=0 \
   "$install/.venv/bin/hibana" serve flashnext --exact --host 127.0.0.1 --port 30004 \
-  --context-length 262144 --max-batch 1 --no-fetch 9>&-
+  --context-length 262144 --max-batch 1 --no-fetch ${tp_args[@]+"${tp_args[@]}"} 9>&-
 
 echo "Avvio Hibana $2 in corso. Attendo che l'API sia pronta. Log: $log"
 last_progress=
@@ -150,6 +186,10 @@ show_progress() {
     END { print loaded + 0, total + 0 }
   ' "$log")
   message="Preparazione del modello"
+  if [[ -n $peer && $total == 0 ]]; then
+    message=$(awk '/syncing the Python environment|^copying / { step=$0 } END { print step }' "$log")
+    message=${message:-"Preparazione delle due Spark"}
+  fi
   if (( total > 0 )); then
     filled=$(( loaded * 20 / total ))
     local hashes=#################### dashes=--------------------
@@ -166,7 +206,7 @@ show_progress() {
   last_progress=$message
 }
 
-for ((attempt=0; attempt<100; attempt++)); do
+for ((attempt=0; attempt<attempts; attempt++)); do
   if health >/dev/null 2>&1; then
     if [[ -t 1 && -n $last_progress ]]; then echo; fi
     expected=off
