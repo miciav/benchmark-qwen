@@ -139,8 +139,36 @@ tmux new-session -d -s "$session" -c "$install" bash -c '
   --context-length 262144 --max-batch 1 --no-fetch 9>&-
 
 echo "Avvio Hibana $2 in corso. Attendo che l'API sia pronta. Log: $log"
+last_progress=
+started=$SECONDS
+show_progress() {
+  local loaded total filled message
+  read -r loaded total < <(awk '
+    /^[[:space:]]*loaded [0-9]+\/[0-9]+ layers/ {
+      split($2, layers, "/"); loaded = layers[1]; total = layers[2]
+    }
+    END { print loaded + 0, total + 0 }
+  ' "$log")
+  message="Preparazione del modello"
+  if (( total > 0 )); then
+    filled=$(( loaded * 20 / total ))
+    local hashes=#################### dashes=--------------------
+    message="[${hashes:0:filled}${dashes:filled}] $loaded/$total layer"
+    if (( loaded == total )); then
+      message="$message · inizializzazione del motore e warm-up"
+    fi
+  fi
+  if [[ -t 1 ]]; then
+    printf '\r%s · %ss\033[K' "$message" "$(( SECONDS - started ))"
+  elif [[ $message != "$last_progress" ]]; then
+    printf '%s\n' "$message"
+  fi
+  last_progress=$message
+}
+
 for ((attempt=0; attempt<100; attempt++)); do
   if health >/dev/null 2>&1; then
+    if [[ -t 1 && -n $last_progress ]]; then echo; fi
     expected=off
     if [[ $2 == w3 ]]; then expected=on; fi
     grep -Eq "3-bit copies: $expected[ ;]" "$log" || fail "Il log non conferma il profilo $2."
@@ -148,7 +176,9 @@ for ((attempt=0; attempt<100; attempt++)); do
     exit 0
   fi
   running || break
+  show_progress
   sleep 3
 done
+if [[ -t 1 && -n $last_progress ]]; then echo; fi
 tail -n 40 "$log" >&2
 fail "Hibana non è pronto. Controlla il log e lo stato della sessione."

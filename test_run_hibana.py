@@ -25,7 +25,7 @@ class HibanaLauncherTests(unittest.TestCase):
         self.executable("flock", "exit 0")
         self.executable("tmux", """
 case "$1" in
-  new-session) touch "$HIBANA_TEST_ROOT/running"; echo "3-bit copies: on (test)" >> "${11}" ;;
+  new-session) touch "$HIBANA_TEST_ROOT/running"; printf "%s\\n" "3-bit copies: on (test)" "  loaded 24/48 layers (12s)" >> "${11}" ;;
   has-session) test -f "$HIBANA_TEST_ROOT/running" ;;
   display-message) [[ $4 == =hibana-flashnext-eval: ]] && cat "$HIBANA_TEST_ROOT/owner" ;;
   send-keys) [[ $3 == =hibana-flashnext-eval: ]] || exit 2; touch "$HIBANA_TEST_ROOT/stopped"; rm "$HIBANA_TEST_ROOT/running" ;;
@@ -60,11 +60,19 @@ esac
             path = runtime_bin / name
             path.write_text("#!/bin/bash\nexit 0\n")
             path.chmod(0o755)
-        self.executable("curl", 'test -f "$HIBANA_TEST_ROOT/running"')
+        self.executable("sleep", "exit 0")
+        self.executable("curl", """
+test -f "$HIBANA_TEST_ROOT/running" || exit 1
+probe="$HIBANA_TEST_ROOT/health-probed"
+test -f "$probe" && exit 0
+touch "$probe"
+exit 1
+""")
         result = self.run_launcher("start", "w3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Avvio Hibana w3", result.stdout)
         self.assertNotIn("già fermo", result.stdout)
+        self.assertIn("[##########----------] 24/48 layer", result.stdout)
         self.assertIn("Hibana w3 pronto", result.stdout)
 
     def test_down_is_idempotent(self):
