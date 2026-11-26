@@ -57,22 +57,27 @@ l'API risponda prima di dichiarare il servizio pronto. Se ci sono richieste
 attive, il cambio e l'arresto ordinario si fermano. Usa
 `./run-hibana.sh down --force` per interromperle esplicitamente.
 
-### Claude Code da un altro computer
+### Claude Code su Hibana locale o remoto
 
-Apri un tunnel SSH, sostituendo `utente@server` con l'host sul quale gira Hibana.
+Sul computer dove usi Claude Code, clona questo repo ed esegui il launcher
+dalla directory del progetto su cui vuoi lavorare. Servono `claude`, `curl`
+e `python3`, più `ssh` per il collegamento remoto.
 
 ```bash
-ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:33004:127.0.0.1:30004 utente@server
+~/benchmark-qwen/run-claude-hibana.sh
 ```
 
-Lascia il tunnel aperto e avvia Claude Code dal tuo progetto locale.
+Il launcher verifica che Hibana serva Flash-Next sulla porta locale 30004.
+Se non lo trova, chiede l'IP o l'host SSH, per esempio `michele@192.0.2.10`.
+Apre un tunnel sulla porta locale 33004 e verifica il modello remoto prima
+di avviare Claude Code. Il tunnel dura quanto la sessione Claude Code.
+La configurazione del client è isolata in `~/.claude-qwen-hibana` e usa
+la finestra di 262.144 token. Lo script si collega a un server già avviato.
+
+Per indicare il server direttamente e passare argomenti a Claude Code:
 
 ```bash
-env -u ANTHROPIC_API_KEY \
-  ANTHROPIC_BASE_URL=http://127.0.0.1:33004 \
-  ANTHROPIC_AUTH_TOKEN=local \
-  CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144 \
-  claude --model RadixArk/Qwen3.8-Flash-Next-NVFP4
+~/benchmark-qwen/run-claude-hibana.sh --remote utente@server -- --continue
 ```
 
 ## Avvio
