@@ -2,7 +2,78 @@
 
 Hardware rilevato: una NVIDIA GB10, aarch64, circa 121 GiB di RAM condivisa,
 driver 580.173.02. Immagine locale: `vllm/vllm-openai:qwen38`.
-Python 3 standard library e Docker con accesso GPU sono gli unici prerequisiti host.
+I benchmark vLLM e SGLang usano Python 3 e Docker con accesso GPU.
+Il setup nativo di Hibana è documentato sotto.
+
+## Hibana e Flash-Next su un singolo GB10
+
+Hibana espone l'API OpenAI Chat Completions e Anthropic Messages su
+`127.0.0.1:30004`. Entrambi i profili usano Qwen3.8-Flash-Next, MTP con
+quattro draft, verifica esatta rispetto ai pesi in uso, contesto da 262.144
+token e una richiesta alla volta.
+
+### Installazione su un altro Spark
+
+Serve un host Linux aarch64 con **un NVIDIA GB10 da 128 GB**, driver NVIDIA 580
+o successivo e CUDA Toolkit 13 in `/usr/local/cuda`. DGX OS include driver e toolkit. Su Ubuntu/Debian, installa gli strumenti di sistema mancanti con
+`sudo apt-get install git curl ca-certificates tmux util-linux build-essential`.
+
+```bash
+git clone https://github.com/miciav/benchmark-qwen.git
+cd benchmark-qwen
+./setup-hibana.sh
+./run-hibana.sh start w3
+```
+
+Il setup installa uv se manca, clona Hibana alla revisione verificata
+`d474b74`, sincronizza l'ambiente Python dal lockfile e scarica i checkpoint
+fissati da Hibana. I pesi a 3 bit vengono verificati con SHA-256. Il setup è
+rieseguibile e riusa la cache. Per preparare solo NVFP4 usa
+`./setup-hibana.sh nvfp4`. Per aggiungere i 3 bit in seguito usa
+`./setup-hibana.sh w3`.
+
+Su un host vuoto, prevedi **circa 200 GiB liberi** per entrambi i profili.
+Il checkpoint NVFP4 occupa circa 126 GiB e i pesi calibrati altri 48 GiB.
+L'ambiente Python e le cache di compilazione richiedono ulteriore spazio.
+Per usare un altro disco, imposta `HIBANA_HOME` per l'installazione e i pesi
+calibrati e `HIBANA_HF_CACHE` per il checkpoint base. Usa gli stessi valori
+nel setup e nel launcher. I default sono `~/hibana-flashnext-eval` e
+`~/.cache/huggingface`.
+
+### Avvio, cambio di profilo e arresto
+
+```bash
+./run-hibana.sh start nvfp4    # Pesi RadixArk originali
+./run-hibana.sh start w3       # Copie calibrate a 3 bit
+./run-hibana.sh status
+./run-hibana.sh logs
+./run-hibana.sh down          # Ferma il servizio e libera GPU e RAM
+```
+
+`start` riusa lo stesso profilo se è già pronto. Quando cambi profilo,
+il riavvio svuota la cache KV e può richiedere qualche minuto. `down`
+conserva checkpoint, ambiente e log su disco. La sessione del tunnel SSH si chiude dal client con Ctrl+C. Il launcher attende che
+l'API risponda prima di dichiarare il servizio pronto. Se ci sono richieste
+attive, il cambio e l'arresto ordinario si fermano. Usa
+`./run-hibana.sh down --force` per interromperle esplicitamente.
+
+### Claude Code da un altro computer
+
+Apri un tunnel SSH, sostituendo `utente@server` con l'host sul quale gira Hibana.
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:33004:127.0.0.1:30004 utente@server
+```
+
+Lascia il tunnel aperto e avvia Claude Code dal tuo progetto locale.
+
+```bash
+env -u ANTHROPIC_API_KEY \
+  ANTHROPIC_BASE_URL=http://127.0.0.1:33004 \
+  ANTHROPIC_AUTH_TOKEN=local \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144 \
+  claude --model RadixArk/Qwen3.8-Flash-Next-NVFP4
+```
 
 ## Avvio
 
