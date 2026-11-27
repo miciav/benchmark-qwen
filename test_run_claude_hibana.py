@@ -48,6 +48,7 @@ esac
 test -z "${ANTHROPIC_API_KEY:-}" && test -z "${CLAUDE_CODE_USE_VERTEX:-}" || exit 95
 printf '%s\\n' "$ANTHROPIC_BASE_URL" "$ANTHROPIC_AUTH_TOKEN" "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" \
   "$CLAUDE_CONFIG_DIR" "$@" > "$TEST_ROOT/claude"
+printf '%s\\n' "${CLAUDE_CODE_AUTO_MODE_SERVER:-}" "${CLAUDE_CODE_AUTO_MODE_MODEL:-}" > "$TEST_ROOT/classifier"
 exit "${TEST_CLAUDE_STATUS:-0}"
 """)
 
@@ -95,6 +96,14 @@ exit "${TEST_CLAUDE_STATUS:-0}"
         result = self.run_script("--remote", "-oProxyCommand=test")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "ssh").exists())
+
+    def test_auto_mode_uses_the_hibana_model_for_classification(self):
+        result = self.run_script("--remote", "michele@192.0.2.10", "--", "--permission-mode", "auto")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "classifier").read_text().splitlines(), [
+            "0", "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+        ])
+        self.assertEqual((self.root / "claude").read_text().splitlines()[-2:], ["--permission-mode", "auto"])
 
 
 if __name__ == "__main__":

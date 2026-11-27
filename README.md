@@ -108,6 +108,22 @@ Per indicare il server direttamente e passare argomenti a Claude Code:
 ~/benchmark-qwen/run-claude-hibana.sh --remote utente@server -- --continue
 ```
 
+### Auto mode con classificatore locale
+
+Con Claude Code 2.1.302 o successivo, il launcher configura le richieste di
+classificazione di Auto mode per usare lo stesso modello su Hibana. Per
+avviare dal Mac una sessione in Auto mode:
+
+```bash
+~/benchmark-qwen/run-claude-hibana.sh --remote michele@149.132.179.35 -- --permission-mode auto
+```
+
+Il controllo delle azioni resta attivo. Le richieste di classificazione
+usano lo stesso endpoint delle richieste di coding e possono aggiungere
+latenza prima dell'esecuzione di un comando. Le impostazioni del
+classificatore non selezionano la modalità di permessi.
+[Documentazione Claude Code](https://code.claude.com/docs/en/permission-modes#choose-the-classifier-model)
+
 ### Velocità di generazione in diretta
 
 Dal Mac, apri un secondo Terminale mentre usi Claude Code:
