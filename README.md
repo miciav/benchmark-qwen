@@ -108,6 +108,19 @@ Per indicare il server direttamente e passare argomenti a Claude Code:
 ~/benchmark-qwen/run-claude-hibana.sh --remote utente@server -- --continue
 ```
 
+### Velocità di generazione in diretta
+
+Dal Mac, apri un secondo Terminale mentre usi Claude Code:
+
+```bash
+~/benchmark-qwen/watch-hibana.sh --remote michele@149.132.179.35
+```
+
+Sulla Spark che espone l'API, puoi usare `./watch-hibana.sh` direttamente.
+Il monitor indica la velocità di generazione del server circa ogni secondo,
+inclusi i token di ragionamento. Durante il prefill o le pause può segnare
+zero. Premi Ctrl+C per uscire.
+
 ## Avvio
 
 Per usare direttamente la configurazione migliore con Claude Code:
